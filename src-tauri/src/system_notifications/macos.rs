@@ -119,7 +119,7 @@ pub(super) fn setup(app: &AppHandle) {
     center.setDelegate(Some(protocol_delegate));
 }
 
-pub(super) async fn ensure_permission() -> CommandResult<()> {
+fn request_authorization() -> oneshot::Receiver<Result<bool, ()>> {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     let (tx, rx) = oneshot::channel::<Result<bool, ()>>();
     let sender = Mutex::new(Some(tx));
@@ -137,6 +137,11 @@ pub(super) async fn ensure_permission() -> CommandResult<()> {
         | UNAuthorizationOptions::Sound
         | UNAuthorizationOptions::Badge;
     center.requestAuthorizationWithOptions_completionHandler(options, &block);
+    rx
+}
+
+pub(super) async fn ensure_permission() -> CommandResult<()> {
+    let rx = request_authorization();
 
     match tokio::time::timeout(PERMISSION_TIMEOUT, rx).await {
         Ok(Ok(Ok(true))) => Ok(()),
