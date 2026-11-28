@@ -2,7 +2,7 @@
 
 NextMail 的版本变更记录。版本号遵循 [Semantic Versioning](https://semver.org/)。
 
-## [1.2.0] - 2026-11-28
+## [1.2.1] - 2026-11-28
 
 ### 改进
 

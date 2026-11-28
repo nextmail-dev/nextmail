@@ -2,7 +2,7 @@
 
 Release notes for NextMail. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] - 2026-11-28
+## [1.2.1] - 2026-11-28
 
 ### Improved
 

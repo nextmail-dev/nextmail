@@ -22,7 +22,7 @@ Nova 与 Lyra 均不在文件夹、收藏夹、联系人入口及设置导航选
 
 ## 2. 产品与当前状态
 
-NextMail 是基于 Tauri 2、React/TypeScript 和 Rust 的本地优先桌面邮件客户端，当前正式版本为 `1.2.0`。
+NextMail 是基于 Tauri 2、React/TypeScript 和 Rust 的本地优先桌面邮件客户端，当前正式版本为 `1.2.1`。
 
 平台边界：
 
@@ -55,7 +55,7 @@ NextMail 是基于 Tauri 2、React/TypeScript 和 Rust 的本地优先桌面邮�
 
 当前实施状态：
 
-- `1.2.0` 已正式发布并通过用户实机验收：重构多线程多文件夹并发同步引擎、动态自适应 IMAP 会话预算、单写者 SQLite 分组提交与前端流畅逐封流式列表；修复 macOS 原生系统通知点击无法唤起应用及跳转对应邮件的问题；确认 Linux x64 正式支持，并接入发布后自动触发官网云端 CI 同步链路。
+- `1.2.1` 已正式发布并通过用户实机验收：重构多线程多文件夹并发同步引擎、动态自适应 IMAP 会话预算、单写者 SQLite 分组提交与前端流畅逐封流式列表；修复 macOS 原生系统通知点击无法唤起应用及跳转对应邮件的问题（`v1.2.0` 草稿因 macOS 异步权限请求跨 await 持有非 `Send` 对象构建失败，于 `1.2.1` 修复并发布）；确认 Linux x64 正式支持，并接入发布后自动触发官网云端 CI 同步链路。
 
 - `1.1.1` 已正式发布并通过用户实机验收：支持点击系统新邮件通知恢复主窗口并定位邮件，汇总通知定位该批最后一封；对齐 Tauri 依赖以修复开发启动版本不匹配。系统通知的平台限制见下文。
 
@@ -279,7 +279,7 @@ HTML-only 邮件的派生纯文本与列表预览只从 `<body>` 内容提取，
 - Composer 图片进入账户隔离的内容寻址存储并以 CID 发件；远程图片不静默下载。
 - SMTP 前生成不可变 MIME/Message-ID，写入 `raw/` 后创建持久化 `send_job`；重试复用相同 MIME。
 - SendWorker 账户内 FIFO、账户间轮转；全局最多两封、每账户最多一封。SMTP 成功后独立 APPEND Sent，归档失败不得再次发信。
-- 客户端头为 `X-Mailer: NextMail/1.2.0`；该值由 Cargo package version 自动生成，版本变化时同步核对各 manifest。
+- 客户端头为 `X-Mailer: NextMail/1.2.1`；该值由 Cargo package version 自动生成，版本变化时同步核对各 manifest。
 
 ## 6. 安全边界
 
