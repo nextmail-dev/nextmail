@@ -2,6 +2,18 @@
 
 Release notes for NextMail. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-11-28
+
+### Improved
+
+- Faster, more responsive mail syncing: multiple folders now sync concurrently, prioritizing the folder you are currently viewing and newest messages first while automatically adapting connection limits to each mail provider.
+- Incoming messages now stream smoothly into the list as they arrive, significantly reducing lag as large mailboxes grow and preventing messages from disappearing while scrolling through pages.
+- Official Linux x64 desktop support with DEB, RPM, and AppImage packages.
+
+### Fixed
+
+- Fixed clicking native macOS system notifications failing to bring NextMail to the front or jump to the corresponding message; clicking either banners or Notification Center history now restores the app from background, minimized, or tray states and opens the message.
+
 ## [1.1.1] - 2026-10-29
 
 ### Improved
