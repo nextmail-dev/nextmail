@@ -138,8 +138,8 @@ export class DemoStore {
       case "list_account_runtime_summaries": return [{ accountId, state: "ready", errorCode: null, retryAt: null, revision: 1 }];
       case "get_reading_preferences": return { autoLoadRemoteImages: false, autoLoadMoreMessages: true, autoLoadMoreContacts: true };
       case "get_desktop_preferences": return { minimizeToTray: false, askBeforeExit: true, autoCheckUpdates: false };
-      case "get_sync_progress": return { accountId, phase: "complete", completed: this.messages.length, total: this.messages.length, currentMailboxName: null, errorCode: null, revision: 1 };
-      case "start_background_services": case "sync_now": case "log_frontend_event": return;
+      case "get_sync_progress": return { accountId, phase: "complete", completed: this.messages.length, total: this.messages.length, currentMailboxName: null, activeMailboxNames: [], errorCode: null, revision: 1 };
+      case "start_background_services": case "sync_now": case "set_sync_focus": case "log_frontend_event": return;
       case "open_composer": return "";
       case "list_pending_operation_status": case "list_drafts": return [];
       case "list_mailboxes": return this.folders.map((folder): MailboxSummary => ({

@@ -20,17 +20,20 @@ use crate::core::{
     AddressPresentation, CommandError, CommandResult, ContactDetail, ContactDraft,
     ContactGroupDetail, ContactGroupDraft, ContactGroupSummary, ContactListPage,
     ContactSuggestions, ContactSummary, ImapAccountConfig, ImapSyncProvider, MailSyncSink,
-    MailboxRole, MailboxSummary, MessageAddress, MessageDetail, MessageListPage, NewMailCandidate,
-    NotificationDisplayMode, NotificationNavigationTarget, PendingOperationKind, RemoteOperation,
-    RemoteOperationKind, SyncInterval, SyncPhase, SyncProgress,
+    MailboxRole, MailboxSummary, MessageAddress, MessageDetail, MessageListItem, MessageListPage,
+    NewMailCandidate, NotificationDisplayMode, NotificationNavigationTarget, PendingOperationKind,
+    RemoteOperation, RemoteOperationKind, SyncFocus, SyncInterval, SyncPhase, SyncProgress,
 };
 use crate::storage::{MailRepository, MailRepositoryProvider, PendingOperationWork};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::OnceCell;
 
 use crate::adapters::AttachmentOpener;
 use crate::application::AppService;
 use crate::notification_runtime::NotificationRuntime;
+
+const UNREAD_VIRTUAL_MAILBOX_ID: &str = "__nextmail_unread__";
+const STARRED_VIRTUAL_MAILBOX_ID: &str = "__nextmail_starred__";
 
 pub struct MailRuntime {
     app: AppHandle,
@@ -41,11 +44,11 @@ pub struct MailRuntime {
     progress_emissions: Mutex<HashMap<String, ProgressEmission>>,
     runtime_states: RwLock<HashMap<String, AccountRuntimeSummary>>,
     supervisors: RwLock<HashMap<String, Arc<AccountSupervisor>>>,
+    active_focus: RwLock<Option<(String, SyncFocus)>>,
     provider: Arc<dyn ImapSyncProvider>,
     repository_provider: Arc<dyn MailRepositoryProvider>,
     attachment_opener: Arc<dyn AttachmentOpener>,
     notifications: Arc<NotificationRuntime>,
-    network_limit: Arc<Semaphore>,
     next_generation: AtomicU64,
     contact_revision: AtomicU64,
     contact_backfills: Mutex<HashSet<String>>,
@@ -70,15 +73,53 @@ impl MailRuntime {
             progress_emissions: Mutex::new(HashMap::new()),
             runtime_states: RwLock::new(HashMap::new()),
             supervisors: RwLock::new(HashMap::new()),
+            active_focus: RwLock::new(None),
             provider,
             repository_provider,
             attachment_opener,
             notifications,
-            network_limit: Arc::new(Semaphore::new(2)),
             next_generation: AtomicU64::new(1),
             contact_revision: AtomicU64::new(1),
             contact_backfills: Mutex::new(HashSet::new()),
             started: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_sync_focus(&self, account_id: &str, mailbox_id: Option<&str>) {
+        let focus = match mailbox_id.map(str::trim).filter(|value| !value.is_empty()) {
+            None => SyncFocus::None,
+            Some(UNREAD_VIRTUAL_MAILBOX_ID) => SyncFocus::Unread,
+            Some(STARRED_VIRTUAL_MAILBOX_ID) => SyncFocus::Starred,
+            Some(id) => SyncFocus::Mailbox(id.to_owned()),
+        };
+        if let Ok(mut guard) = self.active_focus.write() {
+            *guard = if account_id.trim().is_empty() {
+                None
+            } else {
+                Some((account_id.to_owned(), focus))
+            };
+        }
+    }
+
+    pub(super) fn focus_for(&self, account_id: &str) -> SyncFocus {
+        self.active_focus
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|(focused_account, _)| focused_account == account_id)
+                    .map(|(_, focus)| focus.clone())
+            })
+            .unwrap_or(SyncFocus::None)
+    }
+
+    pub(super) fn is_focused_view(&self, account_id: &str, item: &MessageListItem) -> bool {
+        match self.focus_for(account_id) {
+            SyncFocus::Mailbox(mailbox_id) => item.mailbox_id == mailbox_id,
+            SyncFocus::Unread => item.unread,
+            SyncFocus::Starred => item.flagged,
+            SyncFocus::None => false,
         }
     }
 
@@ -233,7 +274,15 @@ impl MailRuntime {
         }
         self.start_contact_backfill(account_id);
         self.update_runtime_state(account_id, AccountRuntimeState::Starting, None, None);
-        self.update_progress(account_id, SyncPhase::Connecting, 0, 0, None, None);
+        self.update_progress(
+            account_id,
+            SyncPhase::Connecting,
+            0,
+            0,
+            None,
+            Vec::new(),
+            None,
+        );
         let runtime = Arc::clone(self);
         let sync_supervisor = Arc::clone(&supervisor);
         tauri::async_runtime::spawn(async move {
@@ -832,7 +881,15 @@ impl MailRuntime {
         supervisor
             .manual_sync_requested
             .store(true, Ordering::Release);
-        self.update_progress(account_id, SyncPhase::Connecting, 0, 0, None, None);
+        self.update_progress(
+            account_id,
+            SyncPhase::Connecting,
+            0,
+            0,
+            None,
+            Vec::new(),
+            None,
+        );
         supervisor.sync_wake.notify_one();
         Ok(())
     }
@@ -888,9 +945,6 @@ impl MailRuntime {
         if !self.is_current_supervisor(account_id, generation) {
             return Err(CommandError::new("account.runtime_stopped"));
         }
-        let _permit = self.network_limit.acquire().await.map_err(|error| {
-            crate::diagnostics::command_error("account.network_unavailable", true, &error)
-        })?;
         let account = self.service.account_record(account_id)?;
         let repository = Arc::clone(self.repository().await?);
         let notification_baseline_ready = repository
@@ -900,7 +954,15 @@ impl MailRuntime {
         tracing::info!(%account_id, report_progress, "sync started");
         self.update_runtime_state(account_id, AccountRuntimeState::Syncing, None, None);
         if report_progress {
-            self.update_progress(account_id, SyncPhase::Connecting, 0, 0, None, None);
+            self.update_progress(
+                account_id,
+                SyncPhase::Connecting,
+                0,
+                0,
+                None,
+                Vec::new(),
+                None,
+            );
         }
         let observer = RuntimeObserver {
             runtime: self,
@@ -909,6 +971,7 @@ impl MailRuntime {
             report_progress,
             candidates: Mutex::new(Vec::new()),
             contacts_changed: AtomicBool::new(false),
+            arrival_batcher: ArrivalBatcher::new(self.app.clone(), account_id.to_owned()),
         };
         let sync_result = match self.imap_config(&account.id).await {
             Ok(config) => {
@@ -917,6 +980,7 @@ impl MailRuntime {
             }
             Err(error) => Err(error),
         };
+        observer.flush_arrivals();
         let result = match sync_result {
             Ok(()) => {
                 repository
@@ -938,7 +1002,15 @@ impl MailRuntime {
                     self.emit_new_mail_candidates(account_id, observer.take_candidates());
                 }
                 if report_progress {
-                    self.update_progress(account_id, SyncPhase::Complete, 1, 1, None, None);
+                    self.update_progress(
+                        account_id,
+                        SyncPhase::Complete,
+                        1,
+                        1,
+                        None,
+                        Vec::new(),
+                        None,
+                    );
                 }
                 self.update_runtime_state(account_id, AccountRuntimeState::Ready, None, None);
                 tracing::info!(%account_id, "sync completed");
@@ -953,6 +1025,7 @@ impl MailRuntime {
                         0,
                         0,
                         None,
+                        Vec::new(),
                         Some(error.code.clone()),
                     );
                 }
@@ -1076,6 +1149,7 @@ impl MailRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_progress(
         &self,
         account_id: &str,
@@ -1083,8 +1157,13 @@ impl MailRuntime {
         completed: u64,
         total: u64,
         current_mailbox_name: Option<String>,
+        active_mailbox_names: Vec<String>,
         error_code: Option<String>,
     ) {
+        let primary_mailbox = active_mailbox_names
+            .first()
+            .cloned()
+            .or(current_mailbox_name);
         let progress = if let Ok(mut values) = self.progress.write() {
             let revision = values
                 .get(account_id)
@@ -1094,7 +1173,8 @@ impl MailRuntime {
                 phase,
                 completed,
                 total,
-                current_mailbox_name,
+                current_mailbox_name: primary_mailbox,
+                active_mailbox_names,
                 error_code,
                 revision,
             };
@@ -1112,7 +1192,7 @@ impl MailRuntime {
         if !emit {
             return;
         }
-        if let Err(error) = self.app.emit("sync-progress", progress) {
+        if let Err(error) = self.app.emit_to("main", "sync-progress", progress) {
             tracing::warn!(%account_id, error_type = std::any::type_name_of_val(&error), "sync progress event failed");
         }
     }

@@ -185,6 +185,7 @@ export interface SyncProgress {
   completed: number;
   total: number;
   currentMailboxName: string | null;
+  activeMailboxNames?: string[];
   errorCode: string | null;
   revision: number;
 }

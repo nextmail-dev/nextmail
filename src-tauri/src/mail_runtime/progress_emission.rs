@@ -3,23 +3,28 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct ProgressEmission {
-    last: Option<(Instant, crate::core::SyncPhase, Option<String>)>,
+    last: Option<(Instant, crate::core::SyncPhase, Option<String>, Vec<String>)>,
 }
 
 impl ProgressEmission {
     pub(super) fn should_emit(&mut self, progress: &SyncProgress, now: Instant) -> bool {
         // Keep the authoritative snapshot current on every message, but do not
         // enqueue thousands of WebView evaluations before JS can coalesce them.
-        let changed = self.last.as_ref().is_none_or(|(last, phase, mailbox)| {
-            phase != &progress.phase
-                || mailbox != &progress.current_mailbox_name
-                || now.duration_since(*last) >= Duration::from_millis(100)
-        });
+        let changed = self
+            .last
+            .as_ref()
+            .is_none_or(|(last, phase, mailbox, active)| {
+                phase != &progress.phase
+                    || mailbox != &progress.current_mailbox_name
+                    || active != &progress.active_mailbox_names
+                    || now.duration_since(*last) >= Duration::from_millis(100)
+            });
         if changed || progress.error_code.is_some() {
             self.last = Some((
                 now,
                 progress.phase.clone(),
                 progress.current_mailbox_name.clone(),
+                progress.active_mailbox_names.clone(),
             ));
             return true;
         }
@@ -41,6 +46,7 @@ mod tests {
             completed: 0,
             total: 10_000,
             current_mailbox_name: Some("Inbox".into()),
+            active_mailbox_names: vec!["Inbox".into()],
             error_code: None,
             revision: 1,
         };

@@ -1392,7 +1392,7 @@ async fn account_sync_interval_defaults_to_one_minute_and_round_trips() {
         .fetch_one(&repository.pool)
         .await
         .unwrap(),
-        "33"
+        "34"
     );
 }
 

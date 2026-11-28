@@ -1,5 +1,6 @@
 {
   "sync.imap_connection_failed": "NextMail could not connect to the IMAP server. Check your network and try again.",
+  "sync.imap_rate_limited": "The mail server temporarily limited concurrent connections. NextMail has reduced concurrency; please try again shortly.",
   "sync.imap_authentication_failed": "IMAP authentication has expired. Reauthentication will be available in account management.",
   "sync.already_running": "This account is already syncing in the background.",
   "sync.message_body_fetch_failed": "The message body could not be downloaded. Check your network and try again.",

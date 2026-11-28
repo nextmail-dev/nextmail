@@ -155,6 +155,8 @@
     "folders": "Synchronizing folders",
     "currentFolder": "Synchronizing folder {{folder}}",
     "currentFolderProgress": "Synchronizing {{folder}} ({{completed}}/{{total}})",
+    "activeFolders": "Synchronizing {{folders}}",
+    "activeFoldersProgress": "Synchronizing {{folders}} ({{completed}}/{{total}})",
     "summaries": "Synchronizing message summaries",
     "bodies": "Synchronizing message bodies",
     "complete": "Sync complete",

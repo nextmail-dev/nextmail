@@ -1,5 +1,6 @@
 {
   "sync.imap_connection_failed": "无法连接 IMAP 服务器，请检查网络后重试。",
+  "sync.imap_rate_limited": "邮件服务器暂时限制了并发连接，NextMail 已降低并发，请稍后重试。",
   "sync.imap_authentication_failed": "IMAP 认证已失效，请稍后在账户管理中重新认证。",
   "sync.already_running": "此账户正在后台同步，请等待同步完成。",
   "sync.message_body_fetch_failed": "无法下载邮件正文，请检查网络后重试。",

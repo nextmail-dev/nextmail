@@ -23,9 +23,11 @@ impl MailRepository {
                 &error,
             )
         })?;
+        let write_actor = super::SyncWriteActor::spawn(pool.clone());
         Ok(Self {
             pool,
             content: ContentStore::new(data_dir),
+            write_actor,
         })
     }
 }

@@ -165,6 +165,28 @@ pub struct StoredMailbox {
     pub notification_baseline_required: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredMailboxSyncState {
+    pub id: String,
+    pub remote_name: String,
+    pub uid_validity: u32,
+    pub uid_next: u32,
+    pub total_count: u32,
+    pub unread_count: u32,
+    pub last_uid: u32,
+    pub highest_modseq: Option<u64>,
+    pub last_synced_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SyncFocus {
+    #[default]
+    None,
+    Mailbox(String),
+    Unread,
+    Starred,
+}
+
 #[derive(Clone, Debug)]
 pub struct MessageUpsertOutcome {
     pub message_id: String,
@@ -205,6 +227,29 @@ pub trait MailSyncSink: Send + Sync {
         message: &RemoteMessage,
     ) -> CommandResult<MessageUpsertOutcome>;
 
+    async fn upsert_messages(
+        &self,
+        account_slot_id: &str,
+        mailbox_id: &str,
+        messages: &[RemoteMessage],
+    ) -> CommandResult<Vec<MessageUpsertOutcome>> {
+        let mut outcomes = Vec::with_capacity(messages.len());
+        for message in messages {
+            outcomes.push(
+                self.upsert_message(account_slot_id, mailbox_id, message)
+                    .await?,
+            );
+        }
+        Ok(outcomes)
+    }
+
+    async fn list_mailbox_sync_states(
+        &self,
+        _account_slot_id: &str,
+    ) -> CommandResult<Vec<StoredMailboxSyncState>> {
+        Ok(Vec::new())
+    }
+
     async fn complete_notification_baseline(&self, account_slot_id: &str) -> CommandResult<()>;
 
     async fn complete_mailbox(&self, mailbox_id: &str, last_uid: u32) -> CommandResult<()>;
@@ -233,7 +278,30 @@ pub trait MailSyncSink: Send + Sync {
         uid_validity: u32,
         highest_modseq: Option<u64>,
         states: &[RemoteMessageState],
-    ) -> CommandResult<()>;
+    ) -> CommandResult<bool>;
+
+    async fn apply_flag_deltas(
+        &self,
+        mailbox_id: &str,
+        uid_validity: u32,
+        highest_modseq: Option<u64>,
+        changed: &[RemoteMessageState],
+    ) -> CommandResult<bool> {
+        let _ = (mailbox_id, uid_validity, highest_modseq, changed);
+        Ok(false)
+    }
+
+    async fn get_imap_session_ceiling(&self, _account_slot_id: &str) -> CommandResult<Option<u8>> {
+        Ok(None)
+    }
+
+    async fn save_imap_session_ceiling(
+        &self,
+        _account_slot_id: &str,
+        _ceiling: u8,
+    ) -> CommandResult<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,20 +360,28 @@ pub enum SyncNotice {
         completed: u64,
         total: u64,
         mailbox_name: Option<String>,
+        active_mailbox_names: Vec<String>,
     },
     Summaries {
         completed: u64,
         total: u64,
         mailbox_name: String,
+        active_mailbox_names: Vec<String>,
     },
     Bodies {
         completed: u64,
         total: u64,
         mailbox_name: String,
+        active_mailbox_names: Vec<String>,
     },
     MailboxChanged {
         mailbox_id: String,
         revision: u64,
+    },
+    MailboxReconciled {
+        mailbox_id: String,
+        revision: u64,
+        changed: bool,
     },
     MessageArrived {
         mailbox_id: String,
@@ -324,6 +400,14 @@ pub enum SyncNotice {
 
 pub trait SyncObserver: Send + Sync {
     fn notify(&self, notice: SyncNotice);
+
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    fn focus(&self) -> SyncFocus {
+        SyncFocus::None
+    }
 }
 
 #[async_trait]

@@ -2,15 +2,25 @@ import { listen } from "@tauri-apps/api/event";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 
+import { api } from "@/app/api";
+import { isDemoMode } from "@/app/demo/session";
+import { reportCaughtError } from "@/app/errorReporting";
 import type {
   MessageListItem,
-  MessageListPage,
   NotificationNavigationTarget,
   SyncProgress,
 } from "@/app/types";
-import { reportCaughtError } from "@/app/errorReporting";
-import { mailQueryKeys, messageQueryKeys } from "../mail-query-keys";
-import { isDemoMode } from "@/app/demo/session";
+import {
+  mailQueryKeys,
+  messageQueryKeys,
+  STARRED_MAILBOX_ID,
+  UNREAD_MAILBOX_ID,
+} from "../mail-query-keys";
+import {
+  applyArrivedMessages,
+  type MessageListData,
+  spliceRefreshedFirstPage,
+} from "../message-arrival-cache";
 
 interface SentNotice {
   id: string;
@@ -29,52 +39,38 @@ interface MailboxRefreshQueue {
   running: boolean;
 }
 
-interface MessageListData {
-  pages: MessageListPage[];
-  pageParams: (string | null)[];
+interface MessagesArrivedBatchPayload {
+  accountId: string;
+  items: MessageListItem[];
+  dirtyMailboxes: Array<{ mailboxId: string; count: number }>;
 }
 
-const MESSAGE_PAGE_SIZE = 50;
-const MAX_ARRIVED_QUEUE = 256;
+interface MailboxReconciledPayload {
+  accountId: string;
+  mailboxId: string;
+  revision: number;
+  changed: boolean;
+}
 
-// Inserts a freshly synced message into the first page of the infinite query
-// cache in the same order the server returns (receivedAt desc, then id desc),
-// so each message appears as it arrives instead of waiting for a snapshot
-// refetch that may already read a whole burst of committed messages.
-function applyArrivedMessage(
-  data: MessageListData | undefined,
-  item: MessageListItem,
-): MessageListData | undefined {
-  if (!data || data.pages.length === 0) return data;
-  const firstPage = data.pages[0];
-  const items = firstPage.items;
-  const existingIndex = items.findIndex((message) => message.id === item.id);
-  if (existingIndex !== -1) {
-    const nextItems = items.map((message, index) =>
-      index === existingIndex ? item : message,
-    );
-    return { ...data, pages: [{ ...firstPage, items: nextItems }, ...data.pages.slice(1)] };
-  }
-  let insertAt = items.findIndex(
-    (message) =>
-      message.receivedAt < item.receivedAt ||
-      (message.receivedAt === item.receivedAt && message.id < item.id),
-  );
-  if (insertAt === -1) insertAt = items.length;
-  if (insertAt >= MESSAGE_PAGE_SIZE && firstPage.nextCursor !== null) {
-    return data;
-  }
-  let nextItems = [...items.slice(0, insertAt), item, ...items.slice(insertAt)];
-  let nextCursor = firstPage.nextCursor;
-  if (nextItems.length > MESSAGE_PAGE_SIZE) {
-    nextItems = nextItems.slice(0, MESSAGE_PAGE_SIZE);
-    const last = nextItems[nextItems.length - 1];
-    nextCursor = `${last.receivedAt}:${last.id}`;
-  }
-  return {
-    ...data,
-    pages: [{ ...firstPage, items: nextItems, nextCursor }, ...data.pages.slice(1)],
-  };
+const MAX_ARRIVED_QUEUE = 512;
+
+function pacingStepForBacklog(backlog: number): number {
+  if (backlog <= 16) return 1;
+  if (backlog <= 64) return 2;
+  if (backlog <= 160) return 4;
+  return 8;
+}
+
+function queryKeyForView(accountId: string, viewMailboxId: string) {
+  if (viewMailboxId === UNREAD_MAILBOX_ID) return mailQueryKeys.unreadMessages(accountId);
+  if (viewMailboxId === STARRED_MAILBOX_ID) return mailQueryKeys.starredMessages(accountId);
+  return mailQueryKeys.messagesForMailbox(accountId, viewMailboxId);
+}
+
+function matchesSelectedView(selectedMailboxId: string, item: MessageListItem): boolean {
+  if (selectedMailboxId === UNREAD_MAILBOX_ID) return item.unread;
+  if (selectedMailboxId === STARRED_MAILBOX_ID) return item.flagged;
+  return item.mailboxId === selectedMailboxId;
 }
 
 export function useMailRuntimeEvents({
@@ -107,54 +103,157 @@ export function useMailRuntimeEvents({
         .catch((error) => reportCaughtError(`event.listen.${eventName}`, error))
     );
 
-    // Preserve one-message-at-a-time arrival semantics without letting Tauri
-    // events drive React synchronously. The selected mailbox consumes one
-    // committed item per animation frame; background mailboxes only need one
-    // snapshot invalidation. The bounded overflow path falls back to the DB
-    // snapshot instead of retaining an unbounded in-memory event backlog.
     const arrivedBuffer = new Map<string, MessageListItem[]>();
     const arrivedOverflow = new Set<string>();
+    const staleMailboxes = new Set<string>();
+    const dirtySidebarAccounts = new Set<string>();
     let arrivedFrame: number | null = null;
+    let sidebarTimer: ReturnType<typeof setTimeout> | null = null;
+
     const scheduleFrame = (callback: FrameRequestCallback) => (
       typeof window.requestAnimationFrame === "function"
         ? window.requestAnimationFrame(callback)
         : window.setTimeout(() => callback(performance.now()), 16)
     );
+
+    const scheduleSidebarInvalidation = (accountId: string) => {
+      dirtySidebarAccounts.add(accountId);
+      if (sidebarTimer !== null) return;
+      sidebarTimer = setTimeout(() => {
+        sidebarTimer = null;
+        if (disposed) return;
+        for (const id of dirtySidebarAccounts) {
+          void queryClient.invalidateQueries({ queryKey: mailQueryKeys.mailboxes(id) });
+        }
+        dirtySidebarAccounts.clear();
+      }, 250);
+    };
+
+    const refreshFirstPageOnly = async (accountId: string, viewMailboxId: string) => {
+      const queryKey = queryKeyForView(accountId, viewMailboxId);
+      const existing = queryClient.getQueryData<MessageListData>(queryKey);
+      if (!existing || existing.pages.length <= 1) {
+        await queryClient.refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: false });
+        return;
+      }
+      try {
+        const freshFirstPage = viewMailboxId === UNREAD_MAILBOX_ID
+          ? await api.listUnreadMessages(accountId, null, 50)
+          : viewMailboxId === STARRED_MAILBOX_ID
+          ? await api.listStarredMessages(accountId, null, 50)
+          : await api.listMessages(accountId, viewMailboxId, null, 50);
+        if (disposed) return;
+        queryClient.setQueryData<MessageListData>(queryKey, (current) => (
+          spliceRefreshedFirstPage(current, freshFirstPage)
+        ));
+      } catch (error) {
+        reportCaughtError("mailbox.first-page-refresh", error);
+      }
+    };
+
+    const enqueueActiveItems = (accountId: string, viewMailboxId: string, items: MessageListItem[]) => {
+      if (items.length === 0) return;
+      const key = `${accountId}\0${viewMailboxId}`;
+      if (arrivedOverflow.has(key)) return;
+      const queue = arrivedBuffer.get(key) ?? [];
+      for (const item of items) {
+        queue.push(item);
+        if (queue.length > MAX_ARRIVED_QUEUE) {
+          queue.length = 0;
+          arrivedOverflow.add(key);
+          break;
+        }
+      }
+      arrivedBuffer.set(key, queue);
+      if (arrivedFrame === null) arrivedFrame = scheduleFrame(flushArrived);
+    };
+
     const flushArrived = () => {
       arrivedFrame = null;
-      if (arrivedBuffer.size === 0) return;
+      if (disposed) return;
+
+      // Flush background mailbox stale markers in one batch without eager refetches.
+      if (staleMailboxes.size > 0) {
+        for (const key of staleMailboxes) {
+          const [accountId, mailboxId] = key.split("\0");
+          void queryClient.invalidateQueries({
+            queryKey: mailQueryKeys.messagesForMailbox(accountId, mailboxId),
+            refetchType: "none",
+          });
+        }
+        staleMailboxes.clear();
+      }
+
+      if (arrivedBuffer.size === 0 && arrivedOverflow.size === 0) return;
       let remaining = false;
-      for (const [key, items] of [...arrivedBuffer]) {
-        const [accountId, mailboxId] = key.split("\0");
-        const queryKey = mailQueryKeys.messagesForMailbox(accountId, mailboxId);
+      const keys = new Set([...arrivedBuffer.keys(), ...arrivedOverflow.keys()]);
+      for (const key of keys) {
+        const [accountId, viewMailboxId] = key.split("\0");
+        const queryKey = queryKeyForView(accountId, viewMailboxId);
         const selected = accountId === selectedAccountIdRef.current
-          && mailboxId === selectedMailboxIdRef.current;
+          && viewMailboxId === selectedMailboxIdRef.current;
+
         if (arrivedOverflow.delete(key)) {
           arrivedBuffer.delete(key);
-          void queryClient.refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: false });
-        } else if (selected && items.length > 0) {
-          const item = items.shift();
-          queryClient.setQueryData<MessageListData>(queryKey, (old) => {
-            return item ? applyArrivedMessage(old, item) : old;
-          });
+          if (selected) {
+            void refreshFirstPageOnly(accountId, viewMailboxId);
+          } else {
+            void queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+          }
+          continue;
+        }
+
+        const items = arrivedBuffer.get(key);
+        if (!items || items.length === 0) {
+          arrivedBuffer.delete(key);
+          continue;
+        }
+
+        if (selected) {
+          const step = pacingStepForBacklog(items.length);
+          const batch = items.splice(0, step);
+          queryClient.setQueryData<MessageListData>(queryKey, (old) => (
+            applyArrivedMessages(old, batch)
+          ));
           if (items.length === 0) arrivedBuffer.delete(key);
           else remaining = true;
         } else {
           arrivedBuffer.delete(key);
-          void queryClient.invalidateQueries({ queryKey });
+          void queryClient.invalidateQueries({ queryKey, refetchType: "none" });
         }
       }
-      if (remaining || arrivedBuffer.size > 0) arrivedFrame = scheduleFrame(flushArrived);
+      if (remaining || arrivedBuffer.size > 0 || arrivedOverflow.size > 0) {
+        arrivedFrame = scheduleFrame(flushArrived);
+      }
     };
-    // Coalesce sync-progress the same way: keep only the latest payload per
-    // account and write it once per ~100ms. A sync commits many messages per
-    // second and every cache write re-renders the progress subscribers;
-    // intermediate revisions are safe to drop, and the revision guard below
-    // still rejects late events after the flush.
+
+    const queueActiveMailboxRefresh = (accountId: string, mailboxId: string) => {
+      const queryKey = queryKeyForView(accountId, mailboxId);
+      const queueId = `${accountId}\0${mailboxId}`;
+      const queue = mailboxRefreshQueuesRef.current.get(queueId) ?? { dirty: false, running: false };
+      queue.dirty = true;
+      mailboxRefreshQueuesRef.current.set(queueId, queue);
+      if (!queue.running) {
+        queue.running = true;
+        void (async () => {
+          while (queue.dirty && !disposed) {
+            queue.dirty = false;
+            await queryClient
+              .refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: false })
+              .catch((error) => reportCaughtError("mailbox.active-refetch", error));
+          }
+          queue.running = false;
+          mailboxRefreshQueuesRef.current.delete(queueId);
+        })();
+      }
+    };
+
+    // Coalesce sync-progress per account at ~100ms while preserving revision monotonicity.
     const progressBuffer = new Map<string, SyncProgress>();
     let progressTimer: ReturnType<typeof setTimeout> | null = null;
     const flushProgress = () => {
       progressTimer = null;
+      if (disposed) return;
       for (const [accountId, payload] of progressBuffer) {
         queryClient.setQueryData<SyncProgress>(
           mailQueryKeys.syncProgress(accountId),
@@ -163,51 +262,81 @@ export function useMailRuntimeEvents({
       }
       progressBuffer.clear();
     };
+
+    // Local user mutations (mark all read, move, delete, drafts refresh).
     void register<{ accountId: string; mailboxId: string }>("mailbox-changed", (payload) => {
       void queryClient.invalidateQueries({ queryKey: mailQueryKeys.mailboxes(payload.accountId) });
       const queryKey = mailQueryKeys.messagesForMailbox(payload.accountId, payload.mailboxId);
       if (payload.accountId === selectedAccountIdRef.current
         && payload.mailboxId === selectedMailboxIdRef.current) {
-        const queueId = `${payload.accountId}\0${payload.mailboxId}`;
-        const queue = mailboxRefreshQueuesRef.current.get(queueId) ?? { dirty: false, running: false };
-        queue.dirty = true;
-        mailboxRefreshQueuesRef.current.set(queueId, queue);
-        if (!queue.running) {
-          queue.running = true;
-          void (async () => {
-            while (queue.dirty && !disposed) {
-              queue.dirty = false;
-              await queryClient
-                .refetchQueries({ queryKey, exact: true, type: "active" }, { cancelRefetch: false })
-                .catch((error) => reportCaughtError("mailbox.active-refetch", error));
-            }
-            queue.running = false;
-            mailboxRefreshQueuesRef.current.delete(queueId);
-          })();
-        }
+        queueActiveMailboxRefresh(payload.accountId, payload.mailboxId);
       } else {
         void queryClient.invalidateQueries({ queryKey });
       }
     });
-    void register<{ accountId: string; mailboxId: string; item: MessageListItem }>("message-arrived", (payload) => {
-      const key = `${payload.accountId}\0${payload.mailboxId}`;
-      // Background mailboxes need only a dirty marker, never retained content.
-      if (payload.accountId !== selectedAccountIdRef.current
-        || payload.mailboxId !== selectedMailboxIdRef.current) {
-        arrivedBuffer.set(key, []);
-        if (arrivedFrame === null) arrivedFrame = scheduleFrame(flushArrived);
-        return;
-      }
-      if (arrivedOverflow.has(key)) return;
-      const items = arrivedBuffer.get(key) ?? [];
-      items.push(payload.item);
-      if (items.length > MAX_ARRIVED_QUEUE) {
-        items.length = 0;
-        arrivedOverflow.add(key);
-      }
-      arrivedBuffer.set(key, items);
-      if (arrivedFrame === null) arrivedFrame = scheduleFrame(flushArrived);
+
+    // Sync folder discovery & count metadata updates: refresh sidebar only.
+    void register<{ accountId: string; mailboxId: string }>("mailbox-metadata-changed", (payload) => {
+      scheduleSidebarInvalidation(payload.accountId);
     });
+
+    // End-of-folder reconciliation: refresh message list only when remote flags
+    // or expunges actually modified local rows.
+    void register<MailboxReconciledPayload>("mailbox-reconciled", (payload) => {
+      scheduleSidebarInvalidation(payload.accountId);
+      if (!payload.changed) return;
+      const isSelectedAccount = payload.accountId === selectedAccountIdRef.current;
+      const currentView = selectedMailboxIdRef.current;
+      if (isSelectedAccount && (
+        currentView === payload.mailboxId
+        || currentView === UNREAD_MAILBOX_ID
+        || currentView === STARRED_MAILBOX_ID
+      )) {
+        queueActiveMailboxRefresh(payload.accountId, currentView);
+      } else {
+        void queryClient.invalidateQueries({
+          queryKey: mailQueryKeys.messagesForMailbox(payload.accountId, payload.mailboxId),
+          refetchType: "none",
+        });
+      }
+    });
+
+    // Aggregated batch arrivals from the concurrent sync engine.
+    void register<MessagesArrivedBatchPayload>("messages-arrived", (payload) => {
+      if (payload.dirtyMailboxes.length > 0) {
+        scheduleSidebarInvalidation(payload.accountId);
+        for (const dirty of payload.dirtyMailboxes) {
+          const isDirectSelected = payload.accountId === selectedAccountIdRef.current
+            && dirty.mailboxId === selectedMailboxIdRef.current;
+          if (!isDirectSelected) {
+            staleMailboxes.add(`${payload.accountId}\0${dirty.mailboxId}`);
+          }
+        }
+        if (staleMailboxes.size > 0 && arrivedFrame === null) {
+          arrivedFrame = scheduleFrame(flushArrived);
+        }
+      }
+      if (payload.accountId !== selectedAccountIdRef.current || payload.items.length === 0) return;
+      const activeView = selectedMailboxIdRef.current;
+      const matching = payload.items.filter((item) => matchesSelectedView(activeView, item));
+      enqueueActiveItems(payload.accountId, activeView, matching);
+    });
+
+    // Backward-compatible single arrival event handler.
+    void register<{ accountId: string; mailboxId: string; item: MessageListItem }>("message-arrived", (payload) => {
+      const normalizedItem = payload.item.mailboxId
+        ? payload.item
+        : { ...payload.item, mailboxId: payload.mailboxId };
+      const isSelectedAccount = payload.accountId === selectedAccountIdRef.current;
+      const activeView = selectedMailboxIdRef.current;
+      if (isSelectedAccount && matchesSelectedView(activeView, normalizedItem)) {
+        enqueueActiveItems(payload.accountId, activeView, [normalizedItem]);
+      } else {
+        staleMailboxes.add(`${payload.accountId}\0${payload.mailboxId}`);
+        if (arrivedFrame === null) arrivedFrame = scheduleFrame(flushArrived);
+      }
+    });
+
     void register<SyncProgress>("sync-progress", (payload) => {
       const buffered = progressBuffer.get(payload.accountId);
       if (!buffered || buffered.revision < payload.revision) progressBuffer.set(payload.accountId, payload);
@@ -267,9 +396,12 @@ export function useMailRuntimeEvents({
         else clearTimeout(arrivedFrame);
       }
       if (progressTimer !== null) clearTimeout(progressTimer);
+      if (sidebarTimer !== null) clearTimeout(sidebarTimer);
       if (contactsTimer !== null) clearTimeout(contactsTimer);
       arrivedBuffer.clear();
       arrivedOverflow.clear();
+      staleMailboxes.clear();
+      dirtySidebarAccounts.clear();
       progressBuffer.clear();
       contactAccounts.clear();
       mailboxRefreshQueuesRef.current.clear();

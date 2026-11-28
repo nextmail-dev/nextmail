@@ -611,6 +611,23 @@ describe("MailboxPane", () => {
       />,
     );
     expect(screen.getByText("Synchronizing Archive (3/9)")).toBeInTheDocument();
+
+    rerender(
+      <MailboxPane
+        {...baseProps}
+        progress={{
+          accountId: "account-one",
+          phase: "summaries",
+          completed: 12,
+          total: 40,
+          currentMailboxName: "Inbox",
+          activeMailboxNames: ["Inbox", "Archive"],
+          errorCode: null,
+          revision: 3,
+        }}
+      />,
+    );
+    expect(screen.getByText("Synchronizing Inbox, Archive (12/40)")).toBeInTheDocument();
   });
 
   it("hides background sync progress unless it was manually requested", () => {

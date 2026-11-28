@@ -155,6 +155,8 @@
     "folders": "正在同步文件夹",
     "currentFolder": "正在同步文件夹 {{folder}}",
     "currentFolderProgress": "正在同步 {{folder}} ({{completed}}/{{total}})",
+    "activeFolders": "正在并行同步 {{folders}}",
+    "activeFoldersProgress": "正在并行同步 {{folders}} ({{completed}}/{{total}})",
     "summaries": "正在同步邮件摘要",
     "bodies": "正在同步邮件正文",
     "complete": "同步完成",

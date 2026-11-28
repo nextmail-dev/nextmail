@@ -16,11 +16,12 @@ struct Provider {
     imap: &'static str,
     smtp: &'static str,
     smtp_port: u16,
+    imap_session_hint: u8,
 }
 
 macro_rules! provider {
-    ([$($domain:literal),*], [$($mx:literal),*], $imap:literal, $smtp:literal, $port:literal) => {
-        Provider { domains: &[$($domain),*], mx: &[$($mx),*], imap: $imap, smtp: $smtp, smtp_port: $port }
+    ([$($domain:literal),*], [$($mx:literal),*], $imap:literal, $smtp:literal, $port:literal, $hint:literal) => {
+        Provider { domains: &[$($domain),*], mx: &[$($mx),*], imap: $imap, smtp: $smtp, smtp_port: $port, imap_session_hint: $hint }
     };
 }
 
@@ -31,56 +32,64 @@ const PROVIDERS: &[Provider] = &[
         ["mx1.qq.com", "mx2.qq.com", "mx3.qq.com"],
         "imap.qq.com",
         "smtp.qq.com",
-        465
+        465,
+        4
     ),
     provider!(
         [],
         ["exmail.qq.com", "mxbiz1.qq.com", "mxbiz2.qq.com"],
         "imap.exmail.qq.com",
         "smtp.exmail.qq.com",
-        465
+        465,
+        4
     ),
     provider!(
         ["163.com"],
         ["163.com"],
         "imap.163.com",
         "smtp.163.com",
-        465
+        465,
+        4
     ),
     provider!(
         ["126.com"],
         ["126.com"],
         "imap.126.com",
         "smtp.126.com",
-        465
+        465,
+        4
     ),
     provider!(
         ["yeah.net"],
         ["yeah.net"],
         "imap.yeah.net",
         "smtp.yeah.net",
-        465
+        465,
+        4
     ),
     provider!(
         [],
         ["qiye.163.com", "qiye163.com"],
         "imap.qiye.163.com",
         "smtp.qiye.163.com",
-        465
+        465,
+        4
     ),
     provider!(
         ["aliyun.com"],
         [],
         "imap.aliyun.com",
         "smtp.aliyun.com",
-        465
+        465,
+        5
     ),
     provider!(
         [],
         ["qiye.aliyun.com", "mxhichina.com"],
         "imap.qiye.aliyun.com",
         "smtp.qiye.aliyun.com",
-        465
+        465,
+        5
     ),
     provider!(
         ["gmail.com", "googlemail.com"],
@@ -92,7 +101,8 @@ const PROVIDERS: &[Provider] = &[
         ],
         "imap.gmail.com",
         "smtp.gmail.com",
-        465
+        465,
+        8
     ),
     provider!(
         [
@@ -106,21 +116,24 @@ const PROVIDERS: &[Provider] = &[
         [],
         "outlook.office365.com",
         "smtp-mail.outlook.com",
-        587
+        587,
+        8
     ),
     provider!(
         [],
         ["mail.protection.outlook.com"],
         "outlook.office365.com",
         "smtp.office365.com",
-        587
+        587,
+        8
     ),
     provider!(
         ["icloud.com", "me.com", "mac.com"],
         ["icloud.com"],
         "imap.mail.me.com",
         "smtp.mail.me.com",
-        587
+        587,
+        6
     ),
     provider!(
         [
@@ -134,66 +147,92 @@ const PROVIDERS: &[Provider] = &[
         ["yahoodns.net"],
         "imap.mail.yahoo.com",
         "smtp.mail.yahoo.com",
-        465
+        465,
+        5
     ),
     provider!(
         ["aol.com", "aim.com"],
         [],
         "imap.aol.com",
         "smtp.aol.com",
-        465
+        465,
+        5
     ),
     provider!(
         ["fastmail.com", "fastmail.fm"],
         ["messagingengine.com"],
         "imap.fastmail.com",
         "smtp.fastmail.com",
-        465
+        465,
+        8
     ),
     provider!(
         ["zoho.com", "zohomail.com"],
         [],
         "imap.zoho.com",
         "smtp.zoho.com",
-        465
+        465,
+        6
     ),
     provider!(
         [],
         ["zoho.com"],
         "imappro.zoho.com",
         "smtppro.zoho.com",
-        465
+        465,
+        6
     ),
-    provider!([], ["zoho.eu"], "imappro.zoho.eu", "smtppro.zoho.eu", 465),
+    provider!(
+        [],
+        ["zoho.eu"],
+        "imappro.zoho.eu",
+        "smtppro.zoho.eu",
+        465,
+        6
+    ),
     provider!(
         [],
         ["zoho.com.cn"],
         "imappro.zoho.com.cn",
         "smtppro.zoho.com.cn",
-        465
+        465,
+        6
     ),
     provider!(
         ["yandex.com", "yandex.ru", "ya.ru", "yandex.kz", "yandex.by"],
         ["mx.yandex.net", "mx.yandex.ru"],
         "imap.yandex.com",
         "smtp.yandex.com",
-        465
+        465,
+        6
     ),
     provider!(
         ["gmx.com", "gmx.us", "gmx.fr"],
         [],
         "imap.gmx.com",
         "mail.gmx.com",
-        465
+        465,
+        4
     ),
     provider!(
         ["gmx.de", "gmx.net", "gmx.at", "gmx.ch"],
         [],
         "imap.gmx.net",
         "mail.gmx.net",
-        465
+        465,
+        4
     ),
 ];
+
+/// Returns a conservative per-account IMAP session ceiling hint for built-in
+/// providers. Unknown hosts return `None` and fall back to the adaptive default.
+pub fn imap_session_hint(host: &str) -> Option<u8> {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    PROVIDERS
+        .iter()
+        .find(|provider| provider.imap == normalized)
+        .map(|provider| provider.imap_session_hint)
+}
 
 fn matches_suffix(host: &str, suffix: &str) -> bool {
     host == suffix
@@ -297,5 +336,14 @@ mod tests {
             )
             .is_none());
         }
+    }
+
+    #[test]
+    fn imap_session_hints_are_conservative_for_strict_providers() {
+        assert_eq!(imap_session_hint("imap.qq.com"), Some(4));
+        assert_eq!(imap_session_hint("IMAP.163.COM."), Some(4));
+        assert_eq!(imap_session_hint("imap.gmail.com"), Some(8));
+        assert_eq!(imap_session_hint("outlook.office365.com"), Some(8));
+        assert_eq!(imap_session_hint("imap.custom-selfhosted.example"), None);
     }
 }

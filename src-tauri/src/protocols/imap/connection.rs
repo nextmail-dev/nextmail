@@ -85,11 +85,62 @@ where
     let mut session = client
         .login(&account.username, &account.password)
         .await
-        .map_err(|(error, _client)| {
-            crate::diagnostics::command_error("sync.imap_authentication_failed", false, &error)
-        })?;
+        .map_err(|(error, _client)| classify_login_error(&error))?;
     crate::protocols::send_imap_id_if_supported(&mut session).await;
     Ok(session)
+}
+
+/// Distinguishes server concurrency/rate-limit rejections during LOGIN from
+/// genuine credential failures so adaptive session scaling shrinks safely
+/// instead of falsely forcing re-authentication. Raw server text is never
+/// logged or forwarded in `CommandError`.
+pub(super) fn is_imap_throttle_error(error: &async_imap::error::Error) -> bool {
+    match error {
+        async_imap::error::Error::ConnectionLost => true,
+        async_imap::error::Error::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+        ),
+        async_imap::error::Error::No(text) | async_imap::error::Error::Bad(text) => {
+            is_throttle_response_text(text)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn is_throttle_response_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "[limit]",
+        "[unavailable]",
+        "[inuse]",
+        "too many",
+        "max connection",
+        "maximum number of connections",
+        "connection limit",
+        "simultaneous connections",
+        "rate limit",
+        "login frequency",
+        "try again later",
+        "over quota",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+#[track_caller]
+fn classify_login_error(error: &async_imap::error::Error) -> CommandError {
+    if is_imap_throttle_error(error) {
+        crate::diagnostics::command_error("sync.imap_rate_limited", true, error)
+    } else if matches!(error, async_imap::error::Error::Io(_)) {
+        crate::diagnostics::command_error("sync.imap_connection_failed", true, error)
+    } else {
+        crate::diagnostics::command_error("sync.imap_authentication_failed", false, error)
+    }
 }
 
 async fn connect_tls(

@@ -13,6 +13,7 @@ pub use credentials::*;
 pub use discovery::*;
 pub use link_opener::*;
 pub use mail_connection::*;
+pub use mail_providers::imap_session_hint;
 pub use sqlite::*;
 pub use storage::*;
 pub use system_fonts::*;

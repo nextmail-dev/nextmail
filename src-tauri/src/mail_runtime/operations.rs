@@ -11,8 +11,8 @@ use crate::{
 use tauri::Emitter;
 
 use super::{
-    remote_operation, required_destination, required_payload, MailRuntime, MailboxChangedEvent,
-    MessageContentChangedEvent, PendingOperationChangedEvent, RuntimeObserver,
+    remote_operation, required_destination, required_payload, ArrivalBatcher, MailRuntime,
+    MailboxChangedEvent, MessageContentChangedEvent, PendingOperationChangedEvent, RuntimeObserver,
 };
 
 impl MailRuntime {
@@ -50,9 +50,6 @@ impl MailRuntime {
             leaf_name,
         };
         let config = self.imap_config(account_id).await?;
-        let _permit = self.network_limit.acquire().await.map_err(|error| {
-            crate::diagnostics::command_error("account.network_unavailable", true, &error)
-        })?;
         let outcome = self
             .provider
             .apply_mailbox_operation(&config, &operation)
@@ -190,9 +187,6 @@ impl MailRuntime {
             .await?;
         ensure_mailbox_structure_mutable(&source.remote_name)?;
         let config = self.imap_config(account_id).await?;
-        let _permit = self.network_limit.acquire().await.map_err(|error| {
-            crate::diagnostics::command_error("account.network_unavailable", true, &error)
-        })?;
         self.provider
             .apply_mailbox_operation(
                 &config,
@@ -224,9 +218,6 @@ impl MailRuntime {
             return Err(CommandError::new("mailbox.not_selectable"));
         }
         let config = self.imap_config(account_id).await?;
-        let _permit = self.network_limit.acquire().await.map_err(|error| {
-            crate::diagnostics::command_error("account.network_unavailable", true, &error)
-        })?;
         self.provider
             .apply_mailbox_operation(
                 &config,
@@ -283,9 +274,6 @@ impl MailRuntime {
         operation: RemoteMailboxOperation,
     ) -> CommandResult<()> {
         let config = self.imap_config(account_id).await?;
-        let _permit = self.network_limit.acquire().await.map_err(|error| {
-            crate::diagnostics::command_error("account.network_unavailable", true, &error)
-        })?;
         let outcome = self
             .provider
             .apply_mailbox_operation(&config, &operation)
@@ -496,9 +484,6 @@ impl MailRuntime {
         let account = self.service.account_record(account_id)?;
         let repository = Arc::clone(self.repository().await?);
         let config = self.imap_config(account_id).await?;
-        let _permit = self.network_limit.acquire().await.map_err(|error| {
-            crate::diagnostics::command_error("account.network_unavailable", true, &error)
-        })?;
         let mut processed = false;
         while let Some(work) = repository
             .operations()
@@ -643,6 +628,7 @@ impl MailRuntime {
             report_progress: false,
             candidates: std::sync::Mutex::new(Vec::new()),
             contacts_changed: std::sync::atomic::AtomicBool::new(false),
+            arrival_batcher: ArrivalBatcher::new(self.app.clone(), account_id.to_owned()),
         };
         let sink = repository.sync_sink();
         let result = self
@@ -659,6 +645,7 @@ impl MailRuntime {
                 &observer,
             )
             .await;
+        observer.flush_arrivals();
         if observer.contacts_changed() {
             self.emit_contacts_changed(account_id);
         }

@@ -443,6 +443,8 @@ pub struct SyncProgress {
     pub completed: u64,
     pub total: u64,
     pub current_mailbox_name: Option<String>,
+    #[serde(default)]
+    pub active_mailbox_names: Vec<String>,
     pub error_code: Option<String>,
     pub revision: u64,
 }
@@ -455,6 +457,7 @@ impl SyncProgress {
             completed: 0,
             total: 0,
             current_mailbox_name: None,
+            active_mailbox_names: Vec::new(),
             error_code: None,
             revision: 0,
         }

@@ -3,6 +3,7 @@ mod encoding;
 mod parse;
 mod path_lock;
 mod provider;
+mod scheduler;
 mod session;
 mod session_budget;
 mod structure;
@@ -12,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use encoding::decode_modified_utf7;
-use encoding::{mailbox_leaf_display_name, mailbox_role};
+use encoding::mailbox_leaf_display_name;
 use parse::{message_flag_state, parse_message_in_background, MessageParseInput};
 pub use provider::AsyncImapProvider;
 
@@ -24,7 +25,7 @@ use crate::core::{
 };
 use async_imap::{
     imap_proto::types::{MessageSection, SectionPath},
-    types::{Flag, NameAttribute},
+    types::Flag,
     Session,
 };
 use futures_util::future::join_all;
@@ -60,7 +61,6 @@ struct FetchedMessageSummary {
 }
 
 struct CommittedSummary {
-    uid: u32,
     message: RemoteMessage,
     outcome: MessageUpsertOutcome,
 }
@@ -79,6 +79,7 @@ struct FolderSyncOptions {
     bodystructure_mode: BodystructureMode,
 }
 
+#[derive(Clone, Debug)]
 struct FolderDescriptor {
     name: String,
     display_name: String,
@@ -86,86 +87,6 @@ struct FolderDescriptor {
     delimiter: Option<String>,
     role: MailboxRole,
     selectable: bool,
-}
-
-async fn sync_session<T>(
-    pool: &mut [Session<T>],
-    account: &ImapAccountConfig,
-    sink: &(dyn MailSyncSink + Send + Sync),
-    observer: &(dyn SyncObserver + Send + Sync),
-    bodystructure_mode: BodystructureMode,
-) -> CommandResult<SyncSessionOutcome>
-where
-    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
-{
-    let folders = pool[0]
-        .list(Some(""), Some("*"))
-        .await
-        .map_err(map_imap_err("sync.folder_list_failed", true))?
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(map_imap_err("sync.folder_list_failed", true))?;
-    let capabilities = pool[0]
-        .capabilities()
-        .await
-        .map_err(map_imap_err("sync.imap_capability_failed", true))?;
-    let condstore = capabilities.has_str("CONDSTORE");
-
-    let descriptors = folders
-        .into_iter()
-        .map(|folder| {
-            let name = folder.name().to_owned();
-            let display_name = decode_modified_utf7(&name);
-            let delimiter = folder.delimiter().map(str::to_owned);
-            FolderDescriptor {
-                role: mailbox_role(&display_name, folder.attributes()),
-                selectable: !folder.attributes().contains(&NameAttribute::NoSelect),
-                progress_name: mailbox_leaf_display_name(&display_name, delimiter.as_deref())
-                    .to_owned(),
-                delimiter,
-                name,
-                display_name,
-            }
-        })
-        .collect::<Vec<_>>();
-
-    // Pre-create the whole folder tree before per-folder message sync so the
-    // sidebar shows the structure immediately instead of folders appearing
-    // one by one. ensure_mailbox only inserts missing rows, so later syncs
-    // are a no-op and stored sync metadata is never clobbered with
-    // preliminary values.
-    precreate_folder_tree(sink, &account.account_slot_id, &descriptors, observer).await?;
-
-    let folder_total = descriptors.len() as u64;
-    for (folder_index, folder) in descriptors.into_iter().enumerate() {
-        observer.notify(SyncNotice::Folders {
-            completed: folder_index as u64,
-            total: folder_total,
-            mailbox_name: Some(folder.progress_name.clone()),
-        });
-        let bodystructure_incompatible = sync_folder(
-            pool,
-            account,
-            sink,
-            observer,
-            FolderSyncOptions {
-                condstore,
-                download_full_messages: account.download_full_messages,
-                bodystructure_mode,
-            },
-            folder,
-        )
-        .await?;
-        if bodystructure_incompatible {
-            return Ok(SyncSessionOutcome::BodystructureIncompatible);
-        }
-    }
-    observer.notify(SyncNotice::Folders {
-        completed: folder_total,
-        total: folder_total,
-        mailbox_name: None,
-    });
-    Ok(SyncSessionOutcome::Complete)
 }
 
 async fn precreate_folder_tree(
@@ -425,7 +346,7 @@ where
         }
     }
 
-    if sessions_usable[0] {
+    let reconciled_changed = if sessions_usable[0] {
         reconcile_flags(
             &mut sessions[0],
             sink,
@@ -434,15 +355,20 @@ where
             highest_modseq,
             &mailbox,
         )
-        .await?;
+        .await?
     } else {
         tracing::warn!(
             mailbox_name = %context.mailbox_name,
             "primary sync session became unusable; skipping flag reconciliation this round"
         );
-    }
+        false
+    };
     sink.complete_mailbox(&mailbox.id, highest_uid).await?;
-    notify_mailbox(observer, mailbox.id);
+    observer.notify(SyncNotice::MailboxReconciled {
+        mailbox_id: mailbox.id,
+        revision: 0,
+        changed: reconciled_changed,
+    });
     Ok(bodystructure_incompatible)
 }
 
@@ -489,10 +415,7 @@ where
             .await
             .map_err(map_imap_err("sync.message_fetch_failed", true))?;
 
-        // Commit each header immediately so a later BODYSTRUCTURE or preview
-        // failure cannot lose already received messages. Arrival events wait
-        // until the bounded preview pass finishes, or use the fixed fallback.
-        let mut batch_messages = Vec::with_capacity(batch.len());
+        let mut fetched_messages = Vec::with_capacity(batch.len());
         while let Some(summary) = summaries
             .try_next()
             .await
@@ -527,96 +450,78 @@ where
             })
             .await?;
             message.modseq = summary.modseq;
-            // Serialize the DB write across workers (see sync_folder). The guard
-            // is held only for the upsert; parsing and observer notifies stay
-            // outside the lock so a slow write never blocks another worker's
-            // fetch or notification.
-            let outcome = {
-                let _write_guard = write_lock.lock().await;
-                sink.upsert_message(&account.account_slot_id, &context.mailbox.id, &message)
-                    .await?
-            };
-            if outcome.contacts_changed {
-                observer.notify(SyncNotice::ContactsChanged);
-            }
             highest_uid = highest_uid.max(summary.uid);
-            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-            observer.notify(SyncNotice::Summaries {
-                completed: done,
-                total,
-                mailbox_name: context.mailbox_name.to_owned(),
-            });
-            batch_messages.push(CommittedSummary {
-                uid,
-                message,
-                outcome,
-            });
+            fetched_messages.push(message);
         }
         drop(summaries);
 
-        // BODYSTRUCTURE rides a separate FETCH so a server grammar quirk in it
-        // can't fail the header batch. Some servers (e.g. QQ Mail delivery
-        // status reports) send NIL for body-fld-enc; imap-proto 0.16 rejects
-        // that and poisons the whole response stream, which previously aborted
-        // the folder sync forever on the same UID. A failed BODYSTRUCTURE
-        // fetch breaks the session, so this worker stops after the current
-        // batch; committed headers keep the immediate reconnect cheap. The
-        // retry disables BODYSTRUCTURE for this account for the rest of the
-        // process. The error is not logged in full because it embeds the raw
-        // server response.
-        if context.bodystructure_mode == BodystructureMode::Disabled {
-            notify_arrivals(observer, context, &batch_messages);
-            continue;
-        }
-        match fetch_bodystructures(session, &batch).await {
-            Ok(by_uid) => {
-                let previews = match fetch_preview_samples(session, &by_uid).await {
-                    Ok(previews) => previews,
-                    Err(error) => {
-                        tracing::warn!(
-                            code = %error.code,
-                            mailbox_name = %context.mailbox_name,
-                            "preview section fetch failed; using the stable fallback for this batch"
-                        );
-                        HashMap::new()
-                    }
-                };
-                for committed in &mut batch_messages {
-                    let mut changed = false;
-                    if let Some(structure) = by_uid.get(&committed.uid) {
-                        if !structure.attachments.is_empty() {
-                            committed.message.attachments = structure.attachments.clone();
-                            changed = true;
+        if context.bodystructure_mode != BodystructureMode::Disabled && !fetched_messages.is_empty()
+        {
+            match fetch_bodystructures(session, &batch).await {
+                Ok(by_uid) => {
+                    let previews = match fetch_preview_samples(session, &by_uid).await {
+                        Ok(previews) => previews,
+                        Err(error) => {
+                            tracing::warn!(
+                                code = %error.code,
+                                mailbox_name = %context.mailbox_name,
+                                "preview section fetch failed; using the stable fallback for this batch"
+                            );
+                            HashMap::new()
+                        }
+                    };
+                    for message in &mut fetched_messages {
+                        if let Some(structure) = by_uid.get(&message.uid) {
+                            if !structure.attachments.is_empty() {
+                                message.attachments = structure.attachments.clone();
+                            }
+                        }
+                        if let Some(preview) = previews.get(&message.uid) {
+                            message.preview = preview.clone();
                         }
                     }
-                    if let Some(preview) = previews.get(&committed.uid) {
-                        committed.message.preview = preview.clone();
-                        changed = true;
-                    }
-                    if !changed {
-                        continue;
-                    }
-                    let _write_guard = write_lock.lock().await;
-                    sink.upsert_message(
-                        &account.account_slot_id,
-                        &context.mailbox.id,
-                        &committed.message,
-                    )
-                    .await?;
                 }
-                notify_arrivals(observer, context, &batch_messages);
+                Err(error) => {
+                    tracing::warn!(
+                        code = %error.code,
+                        mailbox_name = %context.mailbox_name,
+                        batch = ?batch,
+                        "bodystructure fetch failed; continuing without attachment metadata for this batch"
+                    );
+                    session_usable = false;
+                }
             }
-            Err(error) => {
-                notify_arrivals(observer, context, &batch_messages);
-                tracing::warn!(
-                    code = %error.code,
-                    mailbox_name = %context.mailbox_name,
-                    batch = ?batch,
-                    "bodystructure fetch failed; continuing without attachment metadata for this batch"
-                );
-                session_usable = false;
-                break;
-            }
+        }
+
+        let outcomes = {
+            let _write_guard = write_lock.lock().await;
+            sink.upsert_messages(
+                &account.account_slot_id,
+                &context.mailbox.id,
+                &fetched_messages,
+            )
+            .await?
+        };
+        let mut batch_messages = Vec::with_capacity(fetched_messages.len());
+        let mut contacts_changed = false;
+        for (message, outcome) in fetched_messages.into_iter().zip(outcomes) {
+            contacts_changed |= outcome.contacts_changed;
+            batch_messages.push(CommittedSummary { message, outcome });
+        }
+        if contacts_changed {
+            observer.notify(SyncNotice::ContactsChanged);
+        }
+        let done = completed.fetch_add(batch_messages.len() as u64, Ordering::Relaxed)
+            + batch_messages.len() as u64;
+        observer.notify(SyncNotice::Summaries {
+            completed: done,
+            total,
+            mailbox_name: context.mailbox_name.to_owned(),
+            active_mailbox_names: vec![context.mailbox_name.to_owned()],
+        });
+        notify_arrivals(observer, context, &batch_messages);
+        if !session_usable {
+            break;
         }
     }
     Ok((highest_uid, session_usable))
@@ -908,6 +813,7 @@ where
                         completed: done,
                         total,
                         mailbox_name: context.mailbox_name.to_owned(),
+                        active_mailbox_names: vec![context.mailbox_name.to_owned()],
                     });
                     continue;
                 }
@@ -917,6 +823,7 @@ where
                         completed: done,
                         total,
                         mailbox_name: context.mailbox_name.to_owned(),
+                        active_mailbox_names: vec![context.mailbox_name.to_owned()],
                     });
                     continue;
                 }
@@ -938,6 +845,7 @@ where
                     completed: done,
                     total,
                     mailbox_name: context.mailbox_name.to_owned(),
+                    active_mailbox_names: vec![context.mailbox_name.to_owned()],
                 });
             }
             Err(error) if error.code == SELECTIVE_FETCH_UNSUPPORTED => {
@@ -958,6 +866,7 @@ where
                     completed: done,
                     total,
                     mailbox_name: context.mailbox_name.to_owned(),
+                    active_mailbox_names: vec![context.mailbox_name.to_owned()],
                 });
             }
             Err(error) => return Err(error),
@@ -973,7 +882,7 @@ async fn reconcile_flags<T>(
     uid_validity: u32,
     highest_modseq: Option<u64>,
     mailbox: &StoredMailbox,
-) -> CommandResult<()>
+) -> CommandResult<bool>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {

@@ -263,13 +263,6 @@ impl MailRuntime {
                         .remote_message_context(&account.data_slot_id, &message_id)
                         .await?;
                     let config = self.imap_config(&account.id).await?;
-                    let _permit = self.network_limit.acquire().await.map_err(|error| {
-                        crate::diagnostics::command_error(
-                            "account.network_unavailable",
-                            true,
-                            &error,
-                        )
-                    })?;
                     match self
                         .provider
                         .fetch_attachment(
@@ -285,7 +278,6 @@ impl MailRuntime {
                         Err(error)
                             if error.code == crate::protocols::SELECTIVE_FETCH_UNSUPPORTED =>
                         {
-                            drop(_permit);
                             self.fetch_and_store_message(&account.id, &message_id)
                                 .await?;
                             let raw = repository
@@ -420,9 +412,6 @@ impl MailRuntime {
             .remote_message_context(&account.data_slot_id, message_id)
             .await?;
         let config = self.imap_config(&account.id).await?;
-        let _permit = self.network_limit.acquire().await.map_err(|error| {
-            crate::diagnostics::command_error("account.network_unavailable", true, &error)
-        })?;
         let message = self
             .provider
             .fetch_message(
@@ -467,9 +456,6 @@ impl MailRuntime {
             .remote_message_context(&account.data_slot_id, message_id)
             .await?;
         let config = self.imap_config(&account.id).await?;
-        let _permit = self.network_limit.acquire().await.map_err(|error| {
-            crate::diagnostics::command_error("account.network_unavailable", true, &error)
-        })?;
         match self
             .provider
             .fetch_message_body(
@@ -507,7 +493,6 @@ impl MailRuntime {
                 Ok(())
             }
             Err(error) if error.code == crate::protocols::SELECTIVE_FETCH_UNSUPPORTED => {
-                drop(_permit);
                 self.fetch_and_store_message(account_id, message_id).await
             }
             Err(error) => Err(error),

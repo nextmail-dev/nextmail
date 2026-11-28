@@ -14,6 +14,7 @@ use super::{
 pub struct MailRepository {
     pub(crate) pool: SqlitePool,
     pub(crate) content: ContentStore,
+    pub(crate) write_actor: super::SyncWriteActor,
 }
 
 #[derive(Clone)]
@@ -26,6 +27,7 @@ pub struct MailReadRepository {
 pub struct SyncSinkRepository {
     pub(crate) pool: SqlitePool,
     pub(crate) content: ContentStore,
+    pub(crate) write_actor: super::SyncWriteActor,
 }
 
 #[async_trait]
@@ -63,6 +65,7 @@ impl MailRepository {
         SyncSinkRepository {
             pool: self.pool.clone(),
             content: self.content.clone(),
+            write_actor: self.write_actor.clone(),
         }
     }
 

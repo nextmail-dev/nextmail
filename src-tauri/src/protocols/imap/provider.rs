@@ -1,6 +1,5 @@
 use async_imap::Session;
 use async_trait::async_trait;
-use futures_util::future::try_join_all;
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
     hash::{Hash, Hasher},
@@ -11,13 +10,14 @@ use std::{
 use super::{
     connection::{connect_session, BoxedImapTransport},
     path_lock::MailboxPathLockRegistry,
+    scheduler::run_account_sync,
     session::{
         append_message_session, apply_mailbox_operation_session, apply_operation_session,
         fetch_attachment_session, fetch_message_body_session, fetch_message_session,
         replace_draft_session,
     },
-    session_budget::{SessionBudgetRegistry, SYNC_SESSION_COUNT},
-    sync_mailbox_session, sync_session, BodystructureMode, SyncSessionOutcome,
+    session_budget::{SessionBudgetRegistry, SessionPermit},
+    sync_mailbox_session, BodystructureMode, SyncSessionOutcome,
 };
 use crate::core::{
     CommandResult, ImapAccountConfig, ImapSyncProvider, MailSyncSink, MailboxSyncTarget,
@@ -37,8 +37,7 @@ pub struct AsyncImapProvider {
 struct CachedSyncSessions {
     fingerprint: u64,
     idle_since: Instant,
-    permits: Vec<tokio::sync::OwnedSemaphorePermit>,
-    sessions: Vec<Session<BoxedImapTransport>>,
+    sessions: Vec<(SessionPermit, Session<BoxedImapTransport>)>,
 }
 
 const SYNC_SESSION_IDLE_TTL: Duration = Duration::from_secs(120);
@@ -51,43 +50,43 @@ impl ImapSyncProvider for AsyncImapProvider {
         sink: &(dyn MailSyncSink + Send + Sync),
         observer: &(dyn SyncObserver + Send + Sync),
     ) -> CommandResult<()> {
-        // Only one full sync may check out the reusable three-session pool for
-        // an account. Otherwise a second sync can consume the one interactive
-        // permit and wait forever for two permits held by the first pool.
         let sync_lock = self.sync_lock(&account.account_id);
         let _sync_guard = sync_lock.lock().await;
         let path_lock = self.mailbox_path_locks.lock(&account.account_id);
         let _path_guard = path_lock.read().await;
-        // A full sync leases three of the four per-account slots. The remaining
-        // slot lets interactive body/attachment and pending-operation requests
-        // proceed without opening a fifth connection that can cause stricter
-        // servers to reset one of the existing sync sessions.
-        let mut mode = self.bodystructure_mode(account);
-        loop {
-            let (session_permits, mut pool) = self.checkout_sync_sessions(account).await?;
-            let result = sync_session(&mut pool, account, sink, observer, mode).await;
-            match result? {
-                SyncSessionOutcome::Complete => {
-                    self.store_sync_sessions(account, session_permits, pool);
-                    return Ok(());
-                }
-                SyncSessionOutcome::BodystructureIncompatible
-                    if mode == BodystructureMode::Enabled =>
-                {
-                    self.remember_bodystructure_incompatible(account);
-                    mode = BodystructureMode::Disabled;
-                    tracing::warn!(
-                        account_id = %account.account_id,
-                        "reconnecting IMAP sync with BODYSTRUCTURE disabled"
-                    );
-                }
-                SyncSessionOutcome::BodystructureIncompatible => {
-                    return Err(crate::core::CommandError::retryable(
-                        "sync.imap_connection_failed",
-                    ));
-                }
-            }
+
+        let provider_hint = crate::adapters::imap_session_hint(&account.host);
+        let persisted_ceiling = sink
+            .get_imap_session_ceiling(&account.account_slot_id)
+            .await
+            .ok()
+            .flatten();
+        self.session_budgets.configure_account(
+            &account.account_id,
+            provider_hint,
+            persisted_ceiling,
+        );
+
+        let initial_sessions = self.checkout_healthy_sync_sessions(account).await;
+        let mode = self.bodystructure_mode(account);
+        let outcome = run_account_sync(
+            initial_sessions,
+            || connect_session(account),
+            &self.session_budgets,
+            account,
+            sink,
+            observer,
+            mode,
+        )
+        .await?;
+
+        if outcome.bodystructure_disabled {
+            self.remember_bodystructure_incompatible(account);
         }
+        if !outcome.reusable_sessions.is_empty() {
+            self.store_sync_sessions(account, outcome.reusable_sessions);
+        }
+        Ok(())
     }
 
     async fn fetch_message(
@@ -242,57 +241,49 @@ impl AsyncImapProvider {
         lock
     }
 
-    async fn checkout_sync_sessions(
+    async fn checkout_healthy_sync_sessions(
         &self,
         account: &ImapAccountConfig,
-    ) -> CommandResult<(
-        Vec<tokio::sync::OwnedSemaphorePermit>,
-        Vec<Session<BoxedImapTransport>>,
-    )> {
+    ) -> Vec<(SessionPermit, Session<BoxedImapTransport>)> {
         let fingerprint = account_fingerprint(account);
         let cached = self
             .sync_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&account.account_id);
-        if let Some(mut cached) = cached.filter(|cached| {
+        let Some(cached) = cached.filter(|cached| {
             cached.fingerprint == fingerprint
                 && cached.idle_since.elapsed() <= SYNC_SESSION_IDLE_TTL
-                && cached.permits.len() == SYNC_SESSION_COUNT
-                && cached.sessions.len() == SYNC_SESSION_COUNT
-        }) {
-            let healthy =
-                futures_util::future::join_all(cached.sessions.iter_mut().map(Session::noop))
-                    .await
-                    .into_iter()
-                    .all(|result| result.is_ok());
-            if healthy {
-                tracing::debug!(
-                    account_id = %account.account_id,
-                    sessions = cached.sessions.len(),
-                    "reusing healthy IMAP sync sessions"
-                );
-                return Ok((cached.permits, cached.sessions));
-            }
-            tracing::warn!(
+        }) else {
+            return Vec::new();
+        };
+
+        // Probe cached sessions concurrently and retain every healthy session
+        // individually instead of discarding the whole pool when one is stale.
+        let results = futures_util::future::join_all(cached.sessions.into_iter().map(
+            |(permit, mut sess)| async move {
+                match sess.noop().await {
+                    Ok(()) => Some((permit, sess)),
+                    Err(_) => None,
+                }
+            },
+        ))
+        .await;
+        let healthy: Vec<_> = results.into_iter().flatten().collect();
+        if !healthy.is_empty() {
+            tracing::debug!(
                 account_id = %account.account_id,
-                "discarding stale IMAP sync sessions after NOOP failed"
+                sessions = healthy.len(),
+                "reusing healthy IMAP sync sessions"
             );
         }
-        let permits = try_join_all(
-            (0..SYNC_SESSION_COUNT).map(|_| self.session_budgets.acquire(&account.account_id)),
-        )
-        .await?;
-        let sessions =
-            try_join_all((0..SYNC_SESSION_COUNT).map(|_| connect_session(account))).await?;
-        Ok((permits, sessions))
+        healthy
     }
 
     fn store_sync_sessions(
         &self,
         account: &ImapAccountConfig,
-        permits: Vec<tokio::sync::OwnedSemaphorePermit>,
-        sessions: Vec<Session<BoxedImapTransport>>,
+        sessions: Vec<(SessionPermit, Session<BoxedImapTransport>)>,
     ) {
         let idle_since = Instant::now();
         self.sync_sessions
@@ -303,7 +294,6 @@ impl AsyncImapProvider {
                 CachedSyncSessions {
                     fingerprint: account_fingerprint(account),
                     idle_since,
-                    permits,
                     sessions,
                 },
             );
@@ -347,11 +337,11 @@ impl AsyncImapProvider {
     async fn connect_budgeted_session(
         &self,
         account: &ImapAccountConfig,
-    ) -> CommandResult<(
-        tokio::sync::OwnedSemaphorePermit,
-        Session<BoxedImapTransport>,
-    )> {
-        let permit = self.session_budgets.acquire(&account.account_id).await?;
+    ) -> CommandResult<(SessionPermit, Session<BoxedImapTransport>)> {
+        let permit = self
+            .session_budgets
+            .acquire_interactive(&account.account_id)
+            .await?;
         match connect_session(account).await {
             Ok(session) => Ok((permit, session)),
             Err(error) => {

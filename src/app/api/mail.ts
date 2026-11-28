@@ -53,6 +53,8 @@ export const mailApi = {
   getSyncProgress: (accountId: string) =>
     invoke<SyncProgress>("get_sync_progress", { accountId }),
   syncNow: (accountId: string) => invoke<void>("sync_now", { accountId }),
+  setSyncFocus: (accountId: string, mailboxId: string | null) =>
+    invoke<void>("set_sync_focus", { accountId, mailboxId }),
   setMessageRead: (
     accountId: string,
     mailboxId: string,

@@ -214,6 +214,11 @@ export function MainShell({ accounts: initialAccounts, lastSelectedAccountId }: 
 
   useEffect(() => setSelectedMessageMailboxId(""), [selectedMailboxId]);
   useEffect(() => setEditingContactId(""), [selectedAccountId]);
+  useEffect(() => {
+    if (!selectedAccountId) return;
+    const focusMailboxId = workspace === "mail" ? (selectedMailboxId || null) : null;
+    void api.setSyncFocus(selectedAccountId, focusMailboxId).catch(() => undefined);
+  }, [selectedAccountId, selectedMailboxId, workspace]);
 
   useEffect(() => {
     if (!selectedAccountId) return;

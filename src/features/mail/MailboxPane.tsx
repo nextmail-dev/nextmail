@@ -225,15 +225,30 @@ function MailboxPaneContent({
       {activeSync && !collapsed ? (
         <Stack className="rounded-lg border border-border/60 bg-card/60 p-2.5" gap="sm">
           <Text className="text-xs">
-            {progress.phase === "summaries" && progress.currentMailboxName && progress.total > 0
-              ? t("sync.currentFolderProgress", {
-                folder: progress.currentMailboxName,
-                completed: progress.completed,
-                total: progress.total,
-              })
-              : progress.currentMailboxName
-                ? t("sync.currentFolder", { folder: progress.currentMailboxName })
-              : t(`sync.${progress.phase}`)}
+            {(() => {
+              const activeNames = progress.activeMailboxNames?.filter(Boolean) ?? [];
+              if (activeNames.length > 1) {
+                const folders = activeNames.join(", ");
+                return progress.phase === "summaries" && progress.total > 0
+                  ? t("sync.activeFoldersProgress", {
+                    folders,
+                    completed: progress.completed,
+                    total: progress.total,
+                  })
+                  : t("sync.activeFolders", { folders });
+              }
+              const folder = activeNames[0] ?? progress.currentMailboxName;
+              if (progress.phase === "summaries" && folder && progress.total > 0) {
+                return t("sync.currentFolderProgress", {
+                  folder,
+                  completed: progress.completed,
+                  total: progress.total,
+                });
+              }
+              return folder
+                ? t("sync.currentFolder", { folder })
+                : t(`sync.${progress.phase}`);
+            })()}
           </Text>
           <Progress value={percentage} />
         </Stack>

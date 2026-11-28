@@ -344,6 +344,13 @@ pub fn sync_now(state: State<'_, AppState>, account_id: String) -> CommandResult
 }
 
 #[tauri::command]
+pub fn set_sync_focus(state: State<'_, AppState>, account_id: String, mailbox_id: Option<String>) {
+    state
+        .mail
+        .set_sync_focus(&account_id, mailbox_id.as_deref());
+}
+
+#[tauri::command]
 pub async fn set_message_read(
     state: State<'_, AppState>,
     account_id: String,

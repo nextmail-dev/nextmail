@@ -4,16 +4,15 @@ use uuid::Uuid;
 
 use crate::core::{
     CommandError, CommandResult, MailSyncSink, MailboxRole, MessageUpsertOutcome, RemoteMailbox,
-    RemoteMessage, RemoteMessageBody, RemoteMessageState, StoredMailbox, StoredMessageLocation,
-    MISSING_MESSAGE_PREVIEW,
+    RemoteMessage, RemoteMessageBody, RemoteMessageState, StoredMailbox, StoredMailboxSyncState,
+    StoredMessageLocation,
 };
 
 use super::{
-    encode_json, map_storage_err, now, role_to_db, storage_read_error,
-    upsert_remote_message_contacts, SyncSinkRepository,
+    map_storage_err, now, role_to_db, storage_read_error, write_actor::prepare_message_upsert,
+    SyncSinkRepository,
 };
 
-const ATTACHMENT_INSERT_BATCH_SIZE: usize = 100;
 const RECONCILE_UID_INSERT_BATCH_SIZE: usize = 500;
 
 fn is_default_favorite_role(role: &MailboxRole) -> bool {
@@ -67,12 +66,14 @@ impl MailSyncSink for SyncSinkRepository {
         account_slot_id: &str,
         mailbox: &RemoteMailbox,
     ) -> CommandResult<StoredMailbox> {
-        let existing = sqlx::query("SELECT id, uid_validity, last_uid FROM mailboxes WHERE account_slot_id = ? AND remote_name = ?")
-            .bind(account_slot_id)
-            .bind(&mailbox.name)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_storage_err("storage.mailbox_write_failed"))?;
+        let existing = sqlx::query(
+            "SELECT id, uid_validity, last_uid FROM mailboxes WHERE account_slot_id = ? AND remote_name = ?",
+        )
+        .bind(account_slot_id)
+        .bind(&mailbox.name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_storage_err("storage.mailbox_write_failed"))?;
         let (id, last_uid, reset_locations, notification_baseline_required) = if let Some(row) =
             existing
         {
@@ -144,175 +145,77 @@ impl MailSyncSink for SyncSinkRepository {
         mailbox_id: &str,
         message: &RemoteMessage,
     ) -> CommandResult<MessageUpsertOutcome> {
-        let from_json = encode_json(&message.from)?;
-        let to_json = encode_json(&message.to)?;
-        let cc_json = encode_json(&message.cc)?;
-        let references_json = encode_json(&message.references)?;
-        let raw_hash = match message.raw.as_deref() {
-            Some(raw) => Some(self.content.write_raw(raw).await?),
-            None => None,
-        };
-        let body_available = message.plain_text.is_some() || message.safe_html.is_some();
-        let mut transaction = super::begin_write(&self.pool)
-            .await
-            .map_err(map_storage_err("storage.message_write_failed"))?;
-        let existing_location = sqlx::query_scalar::<_, String>(
-            "SELECT message_id FROM message_locations WHERE mailbox_id = ? AND uid_validity = ? AND uid = ?",
-        )
-        .bind(mailbox_id)
-        .bind(i64::from(message.uid_validity))
-        .bind(i64::from(message.uid))
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(map_storage_err("storage.message_write_failed"))?;
+        let prepared = prepare_message_upsert(&self.content, message).await?;
+        let mut outcomes = self
+            .write_actor
+            .upsert_messages(account_slot_id, mailbox_id, vec![prepared])
+            .await?;
+        outcomes
+            .pop()
+            .ok_or_else(|| CommandError::retryable("storage.message_write_failed"))
+    }
 
-        let is_new_location = existing_location.is_none();
-        let message_id = if let Some(id) = existing_location {
-            id
-        } else if let Some(remote_id) = message.message_id.as_deref() {
-            sqlx::query_scalar::<_, String>(
-                "SELECT id FROM messages WHERE account_slot_id = ? AND message_id = ? \
-                 AND rfc822_size = ? AND received_at = ? LIMIT 1",
-            )
-            .bind(account_slot_id)
-            .bind(remote_id)
-            .bind(message.size as i64)
-            .bind(message.received_at)
-            .fetch_optional(&mut *transaction)
+    async fn upsert_messages(
+        &self,
+        account_slot_id: &str,
+        mailbox_id: &str,
+        messages: &[RemoteMessage],
+    ) -> CommandResult<Vec<MessageUpsertOutcome>> {
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prepared = Vec::with_capacity(messages.len());
+        for message in messages {
+            prepared.push(prepare_message_upsert(&self.content, message).await?);
+        }
+        self.write_actor
+            .upsert_messages(account_slot_id, mailbox_id, prepared)
             .await
-            .map_err(map_storage_err("storage.message_write_failed"))?
-            .unwrap_or_else(|| Uuid::new_v4().to_string())
-        } else {
-            Uuid::new_v4().to_string()
-        };
+    }
 
-        sqlx::query(
-            "INSERT INTO messages(id, account_slot_id, subject, from_json, to_json, cc_json, \
-                    received_at, preview, rfc822_size, message_id, references_json, in_reply_to, \
-                    has_attachments, raw_content_hash, body_availability, remote_images_blocked, high_priority, revision) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) \
-             ON CONFLICT(id) DO UPDATE SET subject = excluded.subject, from_json = excluded.from_json, \
-             to_json = excluded.to_json, cc_json = excluded.cc_json, received_at = excluded.received_at, \
-             preview = CASE WHEN excluded.preview = '' THEN messages.preview \
-                       WHEN excluded.preview = ? AND messages.preview != '' THEN messages.preview \
-                       ELSE excluded.preview END, \
-             rfc822_size = excluded.rfc822_size, message_id = COALESCE(excluded.message_id, messages.message_id), \
-             references_json = excluded.references_json, in_reply_to = excluded.in_reply_to, \
-             has_attachments = MAX(messages.has_attachments, excluded.has_attachments), \
-             raw_content_hash = COALESCE(excluded.raw_content_hash, messages.raw_content_hash), \
-             body_availability = CASE WHEN excluded.body_availability = 'available' THEN 'available' ELSE messages.body_availability END, \
-             remote_images_blocked = excluded.remote_images_blocked, high_priority = excluded.high_priority, \
-             revision = messages.revision + 1",
+    async fn list_mailbox_sync_states(
+        &self,
+        account_slot_id: &str,
+    ) -> CommandResult<Vec<StoredMailboxSyncState>> {
+        let rows = sqlx::query(
+            "SELECT id, remote_name, uid_validity, uid_next, total_count, unread_count, \
+                    last_uid, highest_modseq, last_synced_at \
+             FROM mailboxes WHERE account_slot_id = ?",
         )
-        .bind(&message_id)
         .bind(account_slot_id)
-        .bind(&message.subject)
-        .bind(from_json)
-        .bind(to_json)
-        .bind(cc_json)
-        .bind(message.received_at)
-        .bind(&message.preview)
-        .bind(message.size as i64)
-        .bind(&message.message_id)
-        .bind(references_json)
-        .bind(&message.in_reply_to)
-        .bind(i64::from(!message.attachments.is_empty()))
-        .bind(raw_hash)
-        .bind(if body_available { "available" } else { "missing" })
-        .bind(i64::from(message.remote_images_blocked))
-        .bind(i64::from(message.high_priority))
-        .bind(MISSING_MESSAGE_PREVIEW)
-        .execute(&mut *transaction)
+        .fetch_all(&self.pool)
         .await
-        .map_err(map_storage_err("storage.message_write_failed"))?;
-
-        sqlx::query(
-            "INSERT INTO message_locations(id, message_id, mailbox_id, uid, uid_validity, flags_json, \
-                    unread, flagged, internal_date, modseq) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?) \
-             ON CONFLICT(mailbox_id, uid_validity, uid) DO UPDATE SET \
-             unread = CASE WHEN EXISTS (SELECT 1 FROM pending_operations o WHERE \
-               o.message_id = message_locations.message_id AND o.source_mailbox_id = message_locations.mailbox_id \
-               AND o.kind IN ('set_read','set_flagged') AND o.status IN ('queued','running','retry_wait')) \
-               THEN message_locations.unread ELSE excluded.unread END, \
-             flagged = CASE WHEN EXISTS (SELECT 1 FROM pending_operations o WHERE \
-               o.message_id = message_locations.message_id AND o.source_mailbox_id = message_locations.mailbox_id \
-               AND o.kind IN ('set_read','set_flagged') AND o.status IN ('queued','running','retry_wait')) \
-               THEN message_locations.flagged ELSE excluded.flagged END, \
-             internal_date = excluded.internal_date, modseq = COALESCE(excluded.modseq, message_locations.modseq)",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(&message_id)
-        .bind(mailbox_id)
-        .bind(i64::from(message.uid))
-        .bind(i64::from(message.uid_validity))
-        .bind(i64::from(message.unread))
-        .bind(i64::from(message.flagged))
-        .bind(message.received_at)
-        .bind(message.modseq.map(|value| value as i64))
-        .execute(&mut *transaction)
-        .await
-        .map_err(map_storage_err("storage.message_location_write_failed"))?;
-
-        if body_available {
-            sqlx::query(
-                "INSERT INTO message_bodies(message_id, plain_text, safe_html, updated_at) VALUES (?, ?, ?, ?) \
-                 ON CONFLICT(message_id) DO UPDATE SET plain_text = excluded.plain_text, \
-                 safe_html = excluded.safe_html, updated_at = excluded.updated_at",
-            )
-            .bind(&message_id)
-            .bind(&message.plain_text)
-            .bind(&message.safe_html)
-            .bind(now())
-            .execute(&mut *transaction)
-            .await
-            .map_err(map_storage_err("storage.message_body_write_failed"))?;
-        }
-
-        for attachments in message.attachments.chunks(ATTACHMENT_INSERT_BATCH_SIZE) {
-            let mut query = QueryBuilder::<Sqlite>::new(
-                "INSERT INTO attachments(id, message_id, part_index, imap_section, file_name, content_type, size, content_id) ",
-            );
-            query.push_values(attachments, |mut row, attachment| {
-                row.push_bind(Uuid::new_v4().to_string())
-                    .push_bind(&message_id)
-                    .push_bind(i64::from(attachment.part_index))
-                    .push_bind(&attachment.imap_section)
-                    .push_bind(&attachment.file_name)
-                    .push_bind(&attachment.content_type)
-                    .push_bind(attachment.size as i64)
-                    .push_bind(&attachment.content_id);
-            });
-            query.push(
-                " ON CONFLICT(message_id, part_index) DO UPDATE SET \
-                 imap_section = COALESCE(excluded.imap_section, attachments.imap_section), \
-                 file_name = excluded.file_name, content_type = excluded.content_type, \
-                 size = CASE WHEN attachments.availability = 'available' THEN attachments.size ELSE excluded.size END, \
-                 content_id = excluded.content_id",
-            );
-            query
-                .build()
-                .execute(&mut *transaction)
-                .await
-                .map_err(map_storage_err("storage.attachment_write_failed"))?;
-        }
-
-        let contacts_changed = upsert_remote_message_contacts(
-            &mut transaction,
-            account_slot_id,
-            &message_id,
-            &message.contact_addresses,
-        )
-        .await?;
-
-        transaction
-            .commit()
-            .await
-            .map_err(map_storage_err("storage.message_write_failed"))?;
-        Ok(MessageUpsertOutcome {
-            message_id,
-            is_new_location,
-            contacts_changed,
-        })
+        .map_err(map_storage_err("storage.read_failed"))?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(StoredMailboxSyncState {
+                    id: row.try_get("id").map_err(storage_read_error)?,
+                    remote_name: row.try_get("remote_name").map_err(storage_read_error)?,
+                    uid_validity: row
+                        .try_get::<i64, _>("uid_validity")
+                        .map_err(storage_read_error)? as u32,
+                    uid_next: row
+                        .try_get::<i64, _>("uid_next")
+                        .map_err(storage_read_error)? as u32,
+                    total_count: row
+                        .try_get::<i64, _>("total_count")
+                        .map_err(storage_read_error)? as u32,
+                    unread_count: row
+                        .try_get::<i64, _>("unread_count")
+                        .map_err(storage_read_error)? as u32,
+                    last_uid: row
+                        .try_get::<i64, _>("last_uid")
+                        .map_err(storage_read_error)? as u32,
+                    highest_modseq: row
+                        .try_get::<Option<i64>, _>("highest_modseq")
+                        .map_err(storage_read_error)?
+                        .map(|value| value as u64),
+                    last_synced_at: row
+                        .try_get::<Option<i64>, _>("last_synced_at")
+                        .map_err(storage_read_error)?,
+                })
+            })
+            .collect()
     }
 
     async fn complete_notification_baseline(&self, account_slot_id: &str) -> CommandResult<()> {
@@ -401,27 +304,36 @@ impl MailSyncSink for SyncSinkRepository {
         uid_validity: u32,
         highest_modseq: Option<u64>,
         states: &[RemoteMessageState],
-    ) -> CommandResult<()> {
+    ) -> CommandResult<bool> {
         let mut transaction = super::begin_write(&self.pool)
             .await
             .map_err(map_storage_err("storage.mailbox_reconcile_failed"))?;
+        let mut changed_rows = 0u64;
         for state in states {
-            sqlx::query(
+            let unread = i64::from(state.unread);
+            let flagged = i64::from(state.flagged);
+            let modseq = state.modseq.map(|value| value as i64);
+            let updated = sqlx::query(
                 "UPDATE message_locations SET unread = ?, flagged = ?, modseq = ? \
                  WHERE mailbox_id = ? AND uid_validity = ? AND uid = ? AND local_hidden = 0 \
+                 AND (unread != ? OR flagged != ? OR modseq IS NOT ?) \
                  AND NOT EXISTS (SELECT 1 FROM pending_operations o WHERE \
                    o.message_id = message_locations.message_id AND o.source_mailbox_id = message_locations.mailbox_id \
                    AND o.kind IN ('set_read','set_flagged') AND o.status IN ('queued','running','retry_wait'))",
             )
-            .bind(i64::from(state.unread))
-            .bind(i64::from(state.flagged))
-            .bind(state.modseq.map(|value| value as i64))
+            .bind(unread)
+            .bind(flagged)
+            .bind(modseq)
             .bind(mailbox_id)
             .bind(i64::from(uid_validity))
             .bind(i64::from(state.uid))
+            .bind(unread)
+            .bind(flagged)
+            .bind(modseq)
             .execute(&mut *transaction)
             .await
             .map_err(map_storage_err("storage.mailbox_reconcile_failed"))?;
+            changed_rows += updated.rows_affected();
         }
         sqlx::query(
             "CREATE TEMP TABLE IF NOT EXISTS nextmail_reconcile_remote_uids(\
@@ -447,7 +359,7 @@ impl MailSyncSink for SyncSinkRepository {
                 .await
                 .map_err(map_storage_err("storage.mailbox_reconcile_failed"))?;
         }
-        sqlx::query(
+        let deleted = sqlx::query(
             "DELETE FROM message_locations WHERE mailbox_id = ? AND uid_validity = ? \
              AND NOT EXISTS (SELECT 1 FROM nextmail_reconcile_remote_uids remote WHERE remote.uid = message_locations.uid) \
              AND NOT EXISTS (SELECT 1 FROM pending_operations operation WHERE \
@@ -460,8 +372,10 @@ impl MailSyncSink for SyncSinkRepository {
         .execute(&mut *transaction)
         .await
         .map_err(map_storage_err("storage.mailbox_reconcile_failed"))?;
+        changed_rows += deleted.rows_affected();
         sqlx::query(
-            "UPDATE mailboxes SET highest_modseq = ?, total_count = (SELECT COUNT(*) FROM message_locations \
+            "UPDATE mailboxes SET highest_modseq = COALESCE(?, highest_modseq), \
+             total_count = (SELECT COUNT(*) FROM message_locations \
              WHERE mailbox_id = ? AND local_hidden = 0), unread_count = (SELECT COUNT(*) FROM message_locations \
              WHERE mailbox_id = ? AND local_hidden = 0 AND unread = 1), last_synced_at = ?, revision = revision + 1 \
              WHERE id = ?",
@@ -478,6 +392,95 @@ impl MailSyncSink for SyncSinkRepository {
             .commit()
             .await
             .map_err(map_storage_err("storage.mailbox_reconcile_failed"))?;
+        Ok(changed_rows > 0)
+    }
+
+    async fn apply_flag_deltas(
+        &self,
+        mailbox_id: &str,
+        uid_validity: u32,
+        highest_modseq: Option<u64>,
+        changed: &[RemoteMessageState],
+    ) -> CommandResult<bool> {
+        let mut transaction = super::begin_write(&self.pool)
+            .await
+            .map_err(map_storage_err("storage.mailbox_reconcile_failed"))?;
+        let mut changed_rows = 0u64;
+        for state in changed {
+            let unread = i64::from(state.unread);
+            let flagged = i64::from(state.flagged);
+            let modseq = state.modseq.map(|value| value as i64);
+            let updated = sqlx::query(
+                "UPDATE message_locations SET unread = ?, flagged = ?, modseq = ? \
+                 WHERE mailbox_id = ? AND uid_validity = ? AND uid = ? AND local_hidden = 0 \
+                 AND (unread != ? OR flagged != ? OR modseq IS NOT ?) \
+                 AND NOT EXISTS (SELECT 1 FROM pending_operations o WHERE \
+                   o.message_id = message_locations.message_id AND o.source_mailbox_id = message_locations.mailbox_id \
+                   AND o.kind IN ('set_read','set_flagged') AND o.status IN ('queued','running','retry_wait'))",
+            )
+            .bind(unread)
+            .bind(flagged)
+            .bind(modseq)
+            .bind(mailbox_id)
+            .bind(i64::from(uid_validity))
+            .bind(i64::from(state.uid))
+            .bind(unread)
+            .bind(flagged)
+            .bind(modseq)
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_storage_err("storage.mailbox_reconcile_failed"))?;
+            changed_rows += updated.rows_affected();
+        }
+        sqlx::query(
+            "UPDATE mailboxes SET highest_modseq = COALESCE(?, highest_modseq), \
+             total_count = (SELECT COUNT(*) FROM message_locations \
+             WHERE mailbox_id = ? AND local_hidden = 0), unread_count = (SELECT COUNT(*) FROM message_locations \
+             WHERE mailbox_id = ? AND local_hidden = 0 AND unread = 1), last_synced_at = ?, revision = revision + 1 \
+             WHERE id = ?",
+        )
+        .bind(highest_modseq.map(|value| value as i64))
+        .bind(mailbox_id)
+        .bind(mailbox_id)
+        .bind(now())
+        .bind(mailbox_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_storage_err("storage.mailbox_reconcile_failed"))?;
+        transaction
+            .commit()
+            .await
+            .map_err(map_storage_err("storage.mailbox_reconcile_failed"))?;
+        Ok(changed_rows > 0)
+    }
+
+    async fn get_imap_session_ceiling(&self, account_slot_id: &str) -> CommandResult<Option<u8>> {
+        let value = sqlx::query_scalar::<_, i64>(
+            "SELECT ceiling FROM account_imap_session_ceilings WHERE account_slot_id = ?",
+        )
+        .bind(account_slot_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_storage_err("storage.read_failed"))?;
+        Ok(value.and_then(|v| u8::try_from(v).ok()))
+    }
+
+    async fn save_imap_session_ceiling(
+        &self,
+        account_slot_id: &str,
+        ceiling: u8,
+    ) -> CommandResult<()> {
+        sqlx::query(
+            "INSERT INTO account_imap_session_ceilings(account_slot_id, ceiling, updated_at) \
+             VALUES (?, ?, ?) \
+             ON CONFLICT(account_slot_id) DO UPDATE SET ceiling = excluded.ceiling, updated_at = excluded.updated_at",
+        )
+        .bind(account_slot_id)
+        .bind(i64::from(ceiling))
+        .bind(now())
+        .execute(&self.pool)
+        .await
+        .map_err(map_storage_err("storage.mailbox_write_failed"))?;
         Ok(())
     }
 }

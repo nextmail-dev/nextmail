@@ -672,8 +672,8 @@ mod worker_tests {
             _uid_validity: u32,
             _highest_modseq: Option<u64>,
             _states: &[RemoteMessageState],
-        ) -> CommandResult<()> {
-            Ok(())
+        ) -> CommandResult<bool> {
+            Ok(false)
         }
     }
 
@@ -960,9 +960,7 @@ mod worker_tests {
         assert_eq!(highest_uid, 4);
         assert!(session_usable);
         let upserts = sink.upsert_snapshot();
-        assert_eq!(upserts.len(), 7);
-        assert_eq!(&upserts[..4], &[(1, 0), (2, 0), (3, 0), (4, 0)]);
-        assert_eq!(&upserts[4..], &[(1, 0), (2, 1), (3, 0)]);
+        assert_eq!(upserts, vec![(1, 0), (2, 1), (3, 0), (4, 0)]);
         assert_eq!(
             observer.arrival_previews_snapshot(),
             vec![
@@ -1197,5 +1195,444 @@ mod worker_tests {
         server_task.await.unwrap();
         assert!(!incompatible);
         assert_eq!(sink.upsert_snapshot(), vec![(1, 0)]);
+    }
+
+    #[test]
+    fn descending_batches_use_slow_start_and_newest_first_order() {
+        let batches = scheduler::build_descending_batches((1..=35).collect());
+        let lengths = batches.iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(lengths, vec![5, 10, 20]);
+        assert_eq!(batches[0], vec![35, 34, 33, 32, 31]);
+        assert_eq!(batches[1][0], 30);
+        assert_eq!(*batches[2].last().unwrap(), 1);
+    }
+
+    #[test]
+    fn throttle_response_classifier_distinguishes_limits_from_bad_password() {
+        assert!(connection::is_throttle_response_text(
+            "[LIMIT] Too many simultaneous connections"
+        ));
+        assert!(connection::is_throttle_response_text(
+            "Maximum number of connections from user+IP exceeded"
+        ));
+        assert!(connection::is_throttle_response_text(
+            "[UNAVAILABLE] Temporary login frequency limit"
+        ));
+        assert!(!connection::is_throttle_response_text(
+            "[AUTHENTICATIONFAILED] Invalid credentials"
+        ));
+    }
+
+    struct SchedulerMockSink {
+        stored_states: StdMutex<Vec<crate::core::StoredMailboxSyncState>>,
+        upserts: StdMutex<Vec<(String, u32)>>,
+        ceilings: StdMutex<Vec<u8>>,
+        reconciled: StdMutex<Vec<String>>,
+    }
+
+    impl SchedulerMockSink {
+        fn new(states: Vec<crate::core::StoredMailboxSyncState>) -> Self {
+            Self {
+                stored_states: StdMutex::new(states),
+                upserts: StdMutex::new(Vec::new()),
+                ceilings: StdMutex::new(Vec::new()),
+                reconciled: StdMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl MailSyncSink for SchedulerMockSink {
+        async fn ensure_mailbox(
+            &self,
+            _account_slot_id: &str,
+            mailbox: &RemoteMailbox,
+        ) -> CommandResult<Option<StoredMailbox>> {
+            Ok(Some(StoredMailbox {
+                id: format!("mb-{}", mailbox.name),
+                last_uid: 0,
+                highest_modseq: None,
+                notification_baseline_required: true,
+            }))
+        }
+
+        async fn upsert_mailbox(
+            &self,
+            _account_slot_id: &str,
+            mailbox: &RemoteMailbox,
+        ) -> CommandResult<StoredMailbox> {
+            Ok(StoredMailbox {
+                id: format!("mb-{}", mailbox.name),
+                last_uid: 0,
+                highest_modseq: mailbox.highest_modseq,
+                notification_baseline_required: true,
+            })
+        }
+
+        async fn upsert_message(
+            &self,
+            _account_slot_id: &str,
+            mailbox_id: &str,
+            message: &RemoteMessage,
+        ) -> CommandResult<MessageUpsertOutcome> {
+            self.upserts
+                .lock()
+                .unwrap()
+                .push((mailbox_id.to_owned(), message.uid));
+            Ok(MessageUpsertOutcome {
+                message_id: format!("{mailbox_id}-{}", message.uid),
+                is_new_location: true,
+                contacts_changed: false,
+            })
+        }
+
+        async fn list_mailbox_sync_states(
+            &self,
+            _account_slot_id: &str,
+        ) -> CommandResult<Vec<crate::core::StoredMailboxSyncState>> {
+            Ok(self.stored_states.lock().unwrap().clone())
+        }
+
+        async fn complete_notification_baseline(
+            &self,
+            _account_slot_id: &str,
+        ) -> CommandResult<()> {
+            Ok(())
+        }
+
+        async fn complete_mailbox(&self, _mailbox_id: &str, _last_uid: u32) -> CommandResult<()> {
+            Ok(())
+        }
+
+        async fn stored_uids(
+            &self,
+            _mailbox_id: &str,
+            _uid_validity: u32,
+        ) -> CommandResult<Vec<u32>> {
+            Ok(Vec::new())
+        }
+
+        async fn pending_body_locations(
+            &self,
+            _mailbox_id: &str,
+            _received_after: Option<i64>,
+        ) -> CommandResult<Vec<StoredMessageLocation>> {
+            Ok(Vec::new())
+        }
+
+        async fn replace_message_body(
+            &self,
+            _account_slot_id: &str,
+            _message_id: &str,
+            _body: &RemoteMessageBody,
+        ) -> CommandResult<()> {
+            Ok(())
+        }
+
+        async fn reconcile_mailbox(
+            &self,
+            mailbox_id: &str,
+            _uid_validity: u32,
+            _highest_modseq: Option<u64>,
+            _states: &[RemoteMessageState],
+        ) -> CommandResult<bool> {
+            self.reconciled.lock().unwrap().push(mailbox_id.to_owned());
+            Ok(false)
+        }
+
+        async fn save_imap_session_ceiling(
+            &self,
+            _account_slot_id: &str,
+            ceiling: u8,
+        ) -> CommandResult<()> {
+            self.ceilings.lock().unwrap().push(ceiling);
+            Ok(())
+        }
+    }
+
+    struct SchedulerMockObserver {
+        focus: crate::core::SyncFocus,
+        arrived: StdMutex<Vec<(String, String)>>,
+    }
+
+    impl SyncObserver for SchedulerMockObserver {
+        fn notify(&self, notice: SyncNotice) {
+            if let SyncNotice::MessageArrived { mailbox_id, item } = notice {
+                self.arrived.lock().unwrap().push((mailbox_id, item.id));
+            }
+        }
+
+        fn focus(&self) -> crate::core::SyncFocus {
+            self.focus.clone()
+        }
+    }
+
+    async fn spawn_fake_multi_folder_session(
+        folders: Vec<(String, Vec<u32>)>,
+        throttle_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        poison_uid: Option<(String, u32)>,
+        selected_log: std::sync::Arc<StdMutex<Vec<String>>>,
+    ) -> Session<DuplexStream> {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(server);
+            let mut line = String::new();
+            let mut current_folder = String::new();
+            loop {
+                line.clear();
+                let read = lines.read_line(&mut line).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                let mut parts = trimmed.split_whitespace();
+                let Some(tag) = parts.next() else {
+                    continue;
+                };
+                let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                match cmd.as_str() {
+                    "LOGIN" => {
+                        write_all(lines.get_mut(), format!("{tag} OK LOGIN ok\r\n").as_bytes())
+                            .await;
+                    }
+                    "CAPABILITY" => {
+                        write_all(
+                            lines.get_mut(),
+                            format!("* CAPABILITY IMAP4rev1 CONDSTORE\r\n{tag} OK CAPABILITY\r\n")
+                                .as_bytes(),
+                        )
+                        .await;
+                    }
+                    "LIST" => {
+                        let mut out = String::new();
+                        for (name, _) in &folders {
+                            out.push_str(&format!("* LIST () \"/\" \"{name}\"\r\n"));
+                        }
+                        out.push_str(&format!("{tag} OK LIST\r\n"));
+                        write_all(lines.get_mut(), out.as_bytes()).await;
+                    }
+                    "STATUS" => {
+                        let folder_token = parts.next().unwrap_or("").trim_matches('"');
+                        let count = folders
+                            .iter()
+                            .find(|(name, _)| name == folder_token)
+                            .map_or(0, |(_, uids)| uids.len());
+                        let uid_next = folders
+                            .iter()
+                            .find(|(name, _)| name == folder_token)
+                            .and_then(|(_, uids)| uids.iter().max().copied())
+                            .unwrap_or(0)
+                            + 1;
+                        let out = format!(
+                            "* STATUS \"{folder_token}\" (UIDVALIDITY 7 UIDNEXT {uid_next} MESSAGES {count} UNSEEN 0 HIGHESTMODSEQ 42)\r\n{tag} OK STATUS\r\n"
+                        );
+                        write_all(lines.get_mut(), out.as_bytes()).await;
+                    }
+                    "SELECT" | "EXAMINE" => {
+                        let folder_token = parts.next().unwrap_or("").trim_matches('"');
+                        current_folder = folder_token.to_owned();
+                        selected_log.lock().unwrap().push(current_folder.clone());
+                        let count = folders
+                            .iter()
+                            .find(|(name, _)| name == folder_token)
+                            .map_or(0, |(_, uids)| uids.len());
+                        let uid_next = folders
+                            .iter()
+                            .find(|(name, _)| name == folder_token)
+                            .and_then(|(_, uids)| uids.iter().max().copied())
+                            .unwrap_or(0)
+                            + 1;
+                        let out = format!(
+                            "* {count} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT {uid_next}] ok\r\n* OK [HIGHESTMODSEQ 42] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n"
+                        );
+                        write_all(lines.get_mut(), out.as_bytes()).await;
+                    }
+                    "UID" => {
+                        let sub = parts.next().unwrap_or("").to_ascii_uppercase();
+                        if sub == "SEARCH" {
+                            let criteria = parts.next().unwrap_or("").to_ascii_uppercase();
+                            let uids = folders
+                                .iter()
+                                .find(|(name, _)| *name == current_folder)
+                                .map(|(_, uids)| uids.clone())
+                                .unwrap_or_default();
+                            let out = if criteria == "UNSEEN" {
+                                format!("* SEARCH\r\n{tag} OK SEARCH\r\n")
+                            } else {
+                                let joined = uids
+                                    .iter()
+                                    .map(u32::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                format!("* SEARCH {joined}\r\n{tag} OK SEARCH\r\n")
+                            };
+                            write_all(lines.get_mut(), out.as_bytes()).await;
+                        } else if sub == "FETCH" {
+                            let uid_set = parts.next().unwrap_or("");
+                            let rest = trimmed.to_ascii_uppercase();
+                            if rest.contains("BODY.PEEK[HEADER]")
+                                && throttle_once.swap(false, Ordering::AcqRel)
+                            {
+                                write_all(
+                                    lines.get_mut(),
+                                    format!(
+                                        "{tag} NO [LIMIT] Too many simultaneous connections\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                                continue;
+                            }
+                            let uids: Vec<u32> = if uid_set == "1:*" {
+                                folders
+                                    .iter()
+                                    .find(|(name, _)| *name == current_folder)
+                                    .map(|(_, uids)| uids.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                uid_set
+                                    .split(',')
+                                    .filter_map(|s| s.parse::<u32>().ok())
+                                    .collect()
+                            };
+                            let mut out = String::new();
+                            if rest.contains("BODY.PEEK[HEADER]") {
+                                for uid in uids {
+                                    out.push_str(&header_response(uid));
+                                }
+                            } else if rest.contains("BODYSTRUCTURE") {
+                                for uid in uids {
+                                    if poison_uid
+                                        .as_ref()
+                                        .is_some_and(|(f, u)| f == &current_folder && *u == uid)
+                                    {
+                                        out.push_str(&qq_poison_bodystructure(uid));
+                                    } else {
+                                        out.push_str(&plain_bodystructure(uid));
+                                    }
+                                }
+                            } else if rest.contains("BODY.PEEK[1.MIME]") {
+                                for uid in uids {
+                                    out.push_str(&preview_response(uid));
+                                }
+                            } else {
+                                for uid in uids {
+                                    out.push_str(&format!(
+                                        "* {uid} FETCH (UID {uid} FLAGS (\\Seen) MODSEQ (42))\r\n"
+                                    ));
+                                }
+                            }
+                            out.push_str(&tagged_ok(tag));
+                            write_all(lines.get_mut(), out.as_bytes()).await;
+                        }
+                    }
+                    "NOOP" => {
+                        write_all(lines.get_mut(), format!("{tag} OK NOOP\r\n").as_bytes()).await;
+                    }
+                    _ => {
+                        write_all(lines.get_mut(), format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            }
+        });
+        async_imap::Client::new(client)
+            .login("user", "pass")
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scheduler_syncs_multiple_folders_skips_unchanged_and_handles_throttle_and_poison() {
+        let budget = session_budget::SessionBudgetRegistry::default();
+        budget.configure_account("account", Some(6), None);
+        let account = test_account();
+
+        let folders = vec![
+            ("INBOX".to_owned(), (1..=8u32).collect::<Vec<_>>()),
+            ("Sent".to_owned(), vec![1, 2]),
+            ("Archive".to_owned(), vec![10, 11, 12]),
+        ];
+        // Mark "Sent" as already synced with matching STATUS metadata so the
+        // STATUS fast-path skips selecting it completely.
+        let sink = SchedulerMockSink::new(vec![crate::core::StoredMailboxSyncState {
+            id: "mb-Sent".to_owned(),
+            remote_name: "Sent".to_owned(),
+            uid_validity: 7,
+            uid_next: 3,
+            total_count: 2,
+            unread_count: 0,
+            last_uid: 2,
+            highest_modseq: Some(42),
+            last_synced_at: Some(1_000),
+        }]);
+        let observer = SchedulerMockObserver {
+            focus: crate::core::SyncFocus::Mailbox("mb-Archive".to_owned()),
+            arrived: StdMutex::new(Vec::new()),
+        };
+
+        let throttle_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let selected_log = std::sync::Arc::new(StdMutex::new(Vec::<String>::new()));
+
+        let outcome = scheduler::run_account_sync(
+            Vec::new(),
+            || {
+                let folders = folders.clone();
+                let throttle_once = std::sync::Arc::clone(&throttle_once);
+                let selected_log = std::sync::Arc::clone(&selected_log);
+                async move {
+                    Ok(spawn_fake_multi_folder_session(
+                        folders,
+                        throttle_once,
+                        Some(("INBOX".to_owned(), 7)),
+                        selected_log,
+                    )
+                    .await)
+                }
+            },
+            &budget,
+            &account,
+            &sink,
+            &observer,
+            BodystructureMode::Enabled,
+        )
+        .await
+        .unwrap();
+
+        // Sent was skipped via STATUS without ever being SELECTed.
+        let selected = selected_log.lock().unwrap().clone();
+        assert!(!selected.iter().any(|name| name == "Sent"));
+        assert!(selected.iter().any(|name| name == "Archive"));
+        assert!(selected.iter().any(|name| name == "INBOX"));
+
+        // All 8 INBOX + 3 Archive messages were committed despite both a
+        // throttle retry AND a localized BODYSTRUCTURE poison on INBOX UID 7.
+        let mut upserts = sink.upserts.lock().unwrap().clone();
+        upserts.sort();
+        upserts.dedup();
+        assert_eq!(upserts.len(), 11);
+        assert!(outcome.bodystructure_disabled);
+        // Throttle triggered budget shrink and persisted the learned ceiling.
+        assert!(!sink.ceilings.lock().unwrap().is_empty());
+        // First INBOX batch arrived in descending UID order (newest first: 8 before 1).
+        let inbox_arrivals: Vec<String> = observer
+            .arrived
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(mb, _)| mb == "mb-INBOX")
+            .map(|(_, id)| id.clone())
+            .collect();
+        let pos_8 = inbox_arrivals
+            .iter()
+            .position(|id| id == "mb-INBOX-8")
+            .unwrap();
+        let pos_1 = inbox_arrivals
+            .iter()
+            .position(|id| id == "mb-INBOX-1")
+            .unwrap();
+        assert!(
+            pos_8 < pos_1,
+            "newest UID 8 must arrive before oldest UID 1"
+        );
     }
 }

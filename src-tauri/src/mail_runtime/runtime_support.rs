@@ -1,19 +1,23 @@
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::Duration,
 };
 
 use crate::core::{
-    MessageListItem, NewMailCandidate, SyncInterval, SyncNotice, SyncObserver, SyncPhase,
+    MessageListItem, NewMailCandidate, SyncFocus, SyncInterval, SyncNotice, SyncObserver, SyncPhase,
 };
 use serde::Serialize;
-use tauri::Emitter;
+use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
 use super::MailRuntime;
+
+const ARRIVAL_BATCH_MAX_ITEMS: usize = 32;
+const ARRIVAL_BATCH_WINDOW: Duration = Duration::from_millis(32);
 
 pub(super) struct RuntimeObserver<'a> {
     pub(super) runtime: &'a MailRuntime,
@@ -22,6 +26,7 @@ pub(super) struct RuntimeObserver<'a> {
     pub(super) report_progress: bool,
     pub(super) candidates: Mutex<Vec<PendingNewMailCandidate>>,
     pub(super) contacts_changed: AtomicBool,
+    pub(super) arrival_batcher: Arc<ArrivalBatcher>,
 }
 
 impl RuntimeObserver<'_> {
@@ -34,6 +39,104 @@ impl RuntimeObserver<'_> {
 
     pub(super) fn contacts_changed(&self) -> bool {
         self.contacts_changed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn flush_arrivals(&self) {
+        self.arrival_batcher.flush();
+    }
+}
+
+#[derive(Default)]
+struct ArrivalBuffer {
+    items: Vec<MessageListItem>,
+    dirty_mailboxes: HashMap<String, u32>,
+    timer_armed: bool,
+}
+
+/// Per-account arrival aggregator that coalesces committed messages into small
+/// ordered batches (~32ms or 32 items) and delivers them exclusively to the
+/// `main` WebView window.
+pub(super) struct ArrivalBatcher {
+    app: AppHandle,
+    account_id: String,
+    buffer: Mutex<ArrivalBuffer>,
+}
+
+impl ArrivalBatcher {
+    pub(super) fn new(app: AppHandle, account_id: String) -> Arc<Self> {
+        Arc::new(Self {
+            app,
+            account_id,
+            buffer: Mutex::new(ArrivalBuffer::default()),
+        })
+    }
+
+    pub(super) fn push(
+        self: &Arc<Self>,
+        mailbox_id: String,
+        focused_item: Option<MessageListItem>,
+    ) {
+        let should_flush_now;
+        let should_arm_timer;
+        {
+            let mut buf = self
+                .buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *buf.dirty_mailboxes.entry(mailbox_id).or_insert(0) += 1;
+            if let Some(item) = focused_item {
+                buf.items.push(item);
+            }
+            should_flush_now = buf.items.len() >= ARRIVAL_BATCH_MAX_ITEMS;
+            should_arm_timer = !should_flush_now && !buf.timer_armed;
+            if should_arm_timer {
+                buf.timer_armed = true;
+            }
+        }
+        if should_flush_now {
+            self.flush();
+        } else if should_arm_timer {
+            let batcher = Arc::clone(self);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(ARRIVAL_BATCH_WINDOW).await;
+                batcher.flush();
+            });
+        }
+    }
+
+    pub(super) fn flush(&self) {
+        let (items, dirty_mailboxes) = {
+            let mut buf = self
+                .buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            buf.timer_armed = false;
+            if buf.items.is_empty() && buf.dirty_mailboxes.is_empty() {
+                return;
+            }
+            let items = std::mem::take(&mut buf.items);
+            let dirty = buf
+                .dirty_mailboxes
+                .drain()
+                .map(|(mailbox_id, count)| DirtyMailboxCount { mailbox_id, count })
+                .collect::<Vec<_>>();
+            (items, dirty)
+        };
+        if let Err(error) = self.app.emit_to(
+            "main",
+            "messages-arrived",
+            MessagesArrivedBatchEvent {
+                account_id: self.account_id.clone(),
+                items,
+                dirty_mailboxes,
+            },
+        ) {
+            tracing::warn!(
+                account_id = %self.account_id,
+                error_type = std::any::type_name_of_val(&error),
+                "messages arrived batch event failed"
+            );
+        }
     }
 }
 
@@ -96,11 +199,18 @@ impl AccountSupervisor {
 }
 
 impl SyncObserver for RuntimeObserver<'_> {
-    fn notify(&self, notice: SyncNotice) {
-        if !self
+    fn is_cancelled(&self) -> bool {
+        !self
             .runtime
             .is_current_supervisor(&self.account_id, self.generation)
-        {
+    }
+
+    fn focus(&self) -> SyncFocus {
+        self.runtime.focus_for(&self.account_id)
+    }
+
+    fn notify(&self, notice: SyncNotice) {
+        if self.is_cancelled() {
             return;
         }
         match notice {
@@ -108,36 +218,42 @@ impl SyncObserver for RuntimeObserver<'_> {
                 completed,
                 total,
                 mailbox_name,
+                active_mailbox_names,
             } if self.report_progress => self.runtime.update_progress(
                 &self.account_id,
                 SyncPhase::Folders,
                 completed,
                 total,
                 mailbox_name,
+                active_mailbox_names,
                 None,
             ),
             SyncNotice::Summaries {
                 completed,
                 total,
                 mailbox_name,
+                active_mailbox_names,
             } if self.report_progress => self.runtime.update_progress(
                 &self.account_id,
                 SyncPhase::Summaries,
                 completed,
                 total,
                 Some(mailbox_name),
+                active_mailbox_names,
                 None,
             ),
             SyncNotice::Bodies {
                 completed,
                 total,
                 mailbox_name,
+                active_mailbox_names,
             } if self.report_progress => self.runtime.update_progress(
                 &self.account_id,
                 SyncPhase::Bodies,
                 completed,
                 total,
                 Some(mailbox_name),
+                active_mailbox_names,
                 None,
             ),
             SyncNotice::Folders { .. }
@@ -147,8 +263,9 @@ impl SyncObserver for RuntimeObserver<'_> {
                 mailbox_id,
                 revision,
             } => {
-                if let Err(error) = self.runtime.app.emit(
-                    "mailbox-changed",
+                if let Err(error) = self.runtime.app.emit_to(
+                    "main",
+                    "mailbox-metadata-changed",
                     MailboxChangedEvent {
                         account_id: self.account_id.clone(),
                         mailbox_id: mailbox_id.clone(),
@@ -159,26 +276,40 @@ impl SyncObserver for RuntimeObserver<'_> {
                         account_id = %self.account_id,
                         %mailbox_id,
                         error_type = std::any::type_name_of_val(&error),
-                        "mailbox event failed"
+                        "mailbox metadata event failed"
                     );
                 }
             }
-            SyncNotice::MessageArrived { mailbox_id, item } => {
-                if let Err(error) = self.runtime.app.emit(
-                    "message-arrived",
-                    MessageArrivedEvent {
+            SyncNotice::MailboxReconciled {
+                mailbox_id,
+                revision,
+                changed,
+            } => {
+                self.arrival_batcher.flush();
+                if let Err(error) = self.runtime.app.emit_to(
+                    "main",
+                    "mailbox-reconciled",
+                    MailboxReconciledEvent {
                         account_id: self.account_id.clone(),
                         mailbox_id: mailbox_id.clone(),
-                        item,
+                        revision,
+                        changed,
                     },
                 ) {
                     tracing::warn!(
                         account_id = %self.account_id,
                         %mailbox_id,
                         error_type = std::any::type_name_of_val(&error),
-                        "message arrived event failed"
+                        "mailbox reconciled event failed"
                     );
                 }
+            }
+            SyncNotice::MessageArrived { mailbox_id, item } => {
+                let focused = self
+                    .runtime
+                    .is_focused_view(&self.account_id, &item)
+                    .then_some(item);
+                self.arrival_batcher.push(mailbox_id, focused);
             }
             SyncNotice::ContactsChanged => {
                 self.contacts_changed.store(true, Ordering::Release);
@@ -241,10 +372,26 @@ pub(super) struct MailboxChangedEvent {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct MessageArrivedEvent {
+pub(super) struct MailboxReconciledEvent {
     pub(super) account_id: String,
     pub(super) mailbox_id: String,
-    pub(super) item: MessageListItem,
+    pub(super) revision: u64,
+    pub(super) changed: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DirtyMailboxCount {
+    pub(super) mailbox_id: String,
+    pub(super) count: u32,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct MessagesArrivedBatchEvent {
+    pub(super) account_id: String,
+    pub(super) items: Vec<MessageListItem>,
+    pub(super) dirty_mailboxes: Vec<DirtyMailboxCount>,
 }
 
 #[derive(Clone, Serialize)]

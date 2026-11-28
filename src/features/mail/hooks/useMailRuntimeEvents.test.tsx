@@ -3,12 +3,22 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { mailQueryKeys, messageQueryKeys } from "../mail-query-keys";
+import { mailQueryKeys, messageQueryKeys, UNREAD_MAILBOX_ID } from "../mail-query-keys";
 import { useMailRuntimeEvents } from "./useMailRuntimeEvents";
 
-const { listenMock } = vi.hoisted(() => ({ listenMock: vi.fn() }));
+const { listenMock, listMessagesMock } = vi.hoisted(() => ({
+  listenMock: vi.fn(),
+  listMessagesMock: vi.fn(),
+}));
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
+vi.mock("@/app/api", () => ({
+  api: {
+    listMessages: listMessagesMock,
+    listUnreadMessages: vi.fn(),
+    listStarredMessages: vi.fn(),
+  },
+}));
 
 type EventHandler = (event: { payload: never }) => void;
 
@@ -90,7 +100,7 @@ describe("useMailRuntimeEvents", () => {
         wrapper: createWrapper(client),
       },
     );
-    await waitFor(() => expect(handlers.size).toBe(9));
+    await waitFor(() => expect(handlers.size).toBe(12));
 
     act(() => handlers.get("mailbox-changed")?.({
       payload: { accountId: "account-two", mailboxId: "archive" } as never,
@@ -162,10 +172,11 @@ describe("useMailRuntimeEvents", () => {
     act(() => handlers.get("message-arrived")?.({
       payload: { accountId: "account-two", mailboxId: "archive", item: arrivedItem } as never,
     }));
-    // Arrivals for other mailboxes coalesce into a single invalidation per
-    // flush window instead of one invalidation per message.
+    // Arrivals for other mailboxes mark them stale without triggering eager
+    // background refetches.
     await waitFor(() => expect(invalidate).toHaveBeenCalledWith({
       queryKey: mailQueryKeys.messagesForMailbox("account-two", "archive"),
+      refetchType: "none",
     }));
 
     invalidate.mockClear();
@@ -246,7 +257,7 @@ describe("useMailRuntimeEvents", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: mailQueryKeys.accountRuntimes });
 
     rerender({ selectedAccountId: "account-two", selectedMailboxId: "archive" });
-    expect(listenMock).toHaveBeenCalledTimes(9);
+    expect(listenMock).toHaveBeenCalledTimes(12);
     invalidate.mockClear();
     act(() => handlers.get("send-job-changed")?.({
       payload: {
@@ -274,5 +285,119 @@ describe("useMailRuntimeEvents", () => {
 
     unmount();
     await waitFor(() => disposers.forEach((dispose) => expect(dispose).toHaveBeenCalledOnce()));
+  });
+
+  it("streams unread arrivals directly into the active unread virtual view and avoids refetch on unchanged reconcile", async () => {
+    const handlers = new Map<string, EventHandler>();
+    listenMock.mockImplementation((name, handler) => { handlers.set(name, handler); return Promise.resolve(() => undefined); });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const unreadKey = mailQueryKeys.unreadMessages("account-one");
+    client.setQueryData(unreadKey, { pages: [{ items: [], nextCursor: null }], pageParams: [null] });
+    const refetch = vi.spyOn(client, "refetchQueries").mockResolvedValue(undefined);
+
+    const { unmount } = renderHook(
+      () => useMailRuntimeEvents({ selectedAccountId: "account-one", selectedMailboxId: UNREAD_MAILBOX_ID, onSent: vi.fn(), onNavigate: vi.fn() }),
+      { wrapper: createWrapper(client) },
+    );
+    await waitFor(() => expect(handlers.size).toBe(12));
+
+    const unreadMsg = {
+      id: "u-1",
+      mailboxId: "inbox",
+      subject: "Unread",
+      from: [{ name: "Alice", email: "alice@example.com" }],
+      receivedAt: 2000,
+      preview: "Fresh",
+      unread: true,
+      flagged: false,
+      highPriority: false,
+      hasAttachments: false,
+      bodyAvailability: "missing",
+      pendingOperation: false,
+    };
+    const readMsg = { ...unreadMsg, id: "r-1", unread: false, receivedAt: 2001 };
+
+    act(() => {
+      handlers.get("messages-arrived")?.({
+        payload: {
+          accountId: "account-one",
+          items: [unreadMsg, readMsg],
+          dirtyMailboxes: [{ mailboxId: "inbox", count: 2 }],
+        } as never,
+      });
+    });
+
+    await waitFor(() => {
+      const data = client.getQueryData(unreadKey) as { pages: { items: { id: string }[] }[] } | undefined;
+      expect(data?.pages[0].items.map((item) => item.id)).toEqual(["u-1"]);
+    });
+
+    // Sync metadata updates & unchanged reconciliation must not trigger active message refetches.
+    act(() => {
+      handlers.get("mailbox-metadata-changed")?.({
+        payload: { accountId: "account-one", mailboxId: "inbox" } as never,
+      });
+      handlers.get("mailbox-reconciled")?.({
+        payload: { accountId: "account-one", mailboxId: "inbox", revision: 1, changed: false } as never,
+      });
+    });
+    expect(refetch).not.toHaveBeenCalled();
+
+    // Changed reconciliation refreshes the active view.
+    act(() => {
+      handlers.get("mailbox-reconciled")?.({
+        payload: { accountId: "account-one", mailboxId: "inbox", revision: 2, changed: true } as never,
+      });
+    });
+    await waitFor(() => expect(refetch).toHaveBeenCalledTimes(1));
+
+    unmount();
+    client.clear();
+  });
+
+  it("refreshes only page 0 on overflow when multiple pages are already loaded", async () => {
+    vi.useFakeTimers();
+    const handlers = new Map<string, EventHandler>();
+    listenMock.mockImplementation((name, handler) => { handlers.set(name, handler); return Promise.resolve(() => undefined); });
+    const client = new QueryClient();
+    const key = mailQueryKeys.messagesForMailbox("account", "inbox");
+    client.setQueryData(key, {
+      pages: [
+        { items: [{ id: "old-1", mailboxId: "inbox", receivedAt: 200 }], nextCursor: "200:old-1" },
+        { items: [{ id: "older-2", mailboxId: "inbox", receivedAt: 100 }], nextCursor: null },
+      ],
+      pageParams: [null, "200:old-1"],
+    });
+    listMessagesMock.mockResolvedValue({
+      items: [{ id: "fresh-999", mailboxId: "inbox", receivedAt: 999 }],
+      nextCursor: "999:fresh-999",
+    });
+    const refetch = vi.spyOn(client, "refetchQueries").mockResolvedValue(undefined);
+    const { unmount } = renderHook(
+      () => useMailRuntimeEvents({ selectedAccountId: "account", selectedMailboxId: "inbox", onSent: vi.fn(), onNavigate: vi.fn() }),
+      { wrapper: createWrapper(client) },
+    );
+    try {
+      act(() => {
+        const items = Array.from({ length: 600 }, (_, i) => ({
+          id: `burst-${i}`,
+          mailboxId: "inbox",
+          receivedAt: 500 + i,
+        }));
+        handlers.get("messages-arrived")?.({
+          payload: { accountId: "account", items, dirtyMailboxes: [{ mailboxId: "inbox", count: 600 }] } as never,
+        });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      expect(refetch).not.toHaveBeenCalled();
+      expect(listMessagesMock).toHaveBeenCalledWith("account", "inbox", null, 50);
+      const data = client.getQueryData(key) as { pages: { items: { id: string }[] }[] };
+      expect(data.pages[0].items[0].id).toBe("fresh-999");
+      expect(data.pages[1].items[0].id).toBe("older-2");
+    } finally {
+      unmount();
+      client.clear();
+      vi.useRealTimers();
+    }
   });
 });

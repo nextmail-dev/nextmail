@@ -161,6 +161,7 @@ pub fn run() {
             commands::open_contact_composer,
             commands::get_sync_progress,
             commands::sync_now,
+            commands::set_sync_focus,
             commands::set_message_read,
             commands::set_message_flagged,
             commands::move_messages,
