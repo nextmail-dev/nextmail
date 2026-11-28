@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "docs/**"
+      - "assets/**"
+      - "README.md"
+      - "README_ZH.md"
+      - "CHANGELOG.md"
+      - "CHANGELOG_EN.md"
+      - "AGENTS.md"
+      - "SECURITY.md"
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "docs/**"
+      - "assets/**"
+      - "README.md"
+      - "README_ZH.md"
+      - "CHANGELOG.md"
+      - "CHANGELOG_EN.md"
+      - "AGENTS.md"
+      - "SECURITY.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  frontend:
+    name: Frontend test & build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run frontend unit tests
+        run: pnpm test
+
+      - name: Run frontend typecheck and build
+        run: pnpm build
+
+      - name: Run release helper tests
+        run: node --test .github/scripts/generate-updater-manifests.test.mjs
+
+  rust:
+    name: Rust checks (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            platform: ubuntu-22.04
+            check-fmt: true
+            components: rustfmt, clippy
+          - name: Windows x64
+            platform: windows-latest
+            check-fmt: false
+            components: clippy
+          - name: macOS arm64
+            platform: macos-15
+            check-fmt: false
+            components: clippy
+    runs-on: ${{ matrix.platform }}
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: ${{ matrix.components }}
+
+      - name: Restore Rust build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Check Rust formatting
+        if: matrix.check-fmt
+        run: cargo fmt --all -- --check
+
+      - name: Run Rust unit tests
+        run: cargo test --locked
+
+      - name: Run Rust Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings

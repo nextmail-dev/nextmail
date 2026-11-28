@@ -46,7 +46,7 @@ git diff --check
 
 - 仓库没有根 Cargo Workspace，**不要**运行 `cargo test --workspace`。
 - 日常不运行 Tauri bundle；仅在用户明确要求发布或打包时执行。
-- 前端没有 ESLint/Prettier，也没有普通分支或 PR CI。
+- 前端没有 ESLint/Prettier；常规推送与 PR 由 `.github/workflows/ci.yml` 执行前端测试构建和三平台 Rust `fmt/test/clippy` 校验（不打包），`.github/workflows/security.yml` 运行 CodeQL、`cargo-deny`、`pnpm audit` 和 PR 依赖审查，依赖更新由 `renovate.json` 每周一分组提交并由人工合并。
 - Node.js 依赖只用 pnpm；当前不使用 Python，未来需要时只用 uv。
 - 纯文档修改至少检查 Markdown 本地链接、陈旧引用和 `git diff --check`，无需运行产品构建或 Tauri bundle。
 

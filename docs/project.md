@@ -422,7 +422,7 @@ git diff --check
 - 搜索支持当前账户内的当前文件夹或全部可选文件夹，不做跨账户或会话聚合；1–2 字符的无结果、稀有结果查询仍是目标范围内的顺序检查，是否需要额外短字符倒排索引应以大型真实数据库基准决定。
 - 通知默认使用自有窗口，可在设置中切换为系统通知：Windows/Linux 与未打包的 macOS 开发进程通过官方 `tauri-plugin-notification` 插件发送与回调；打包为 `.app` 的 macOS 应用直接通过原生 `UNUserNotificationCenter` 及其常驻 Delegate 请求权限、投递通知并处理横幅/通知中心点击，点击时在主线程恢复并激活应用（`unhide` + `activate` / `activateIgnoringOtherApps`）与主窗口，再凭一次性随机 Token 定位对应邮件并标记已读。
 - Vite 主入口仍有大于 500 kB 的 chunk 警告；不要把全局拆包混入无关阶段。
-- 前端没有 ESLint/Prettier，也没有普通分支或 PR CI。
+- 前端没有 ESLint/Prettier；常规 `main` 推送与 PR 由 `.github/workflows/ci.yml` 运行前端 `pnpm test` / `pnpm build` 与 Linux/Windows/macOS 三平台 Rust `fmt` / `test` / `clippy` 校验（不做 Tauri 打包），`.github/workflows/security.yml` 负责 CodeQL（JS/TS + Actions）、`src-tauri/deny.toml`（RustSec 漏洞与许可证白名单）、`pnpm audit` 与 PR 依赖审查；依赖更新由根目录 `renovate.json` 每周一分组提 PR（新版本 3 天冷静期、Tauri 前后端跨生态同组升级、全部人工合并）。
 - 日志在应用本地数据目录的 `logs/nextmail.YYYY-MM-DD.log`，按日滚动，最多保留 14 个日志文件；写入队列上限 1,024 条，正常退出时显式刷新。文件日志无法初始化时退回 stderr，不因日志初始化 panic。只接收 NextMail 自身 tracing target，避免 `RUST_LOG` 打开第三方协议内容日志。同一错误码/来源/原因在 60 秒内合并，下一条同类日志携带被抑制数量；去重表最多 256 项。前端上报最多 4 个并发、128 项去重状态，Rust 再验证代码与分类并限流；原始异常文本、堆栈、params 和 panic payload 均不写入日志。未分类错误保留类型和来源，不根据原始文本猜测原因。
 - 远程图片代理/缓存、CSS 背景图和 Web Font 未实现。
 - Windows 正式代码签名与 Apple Developer 签名/公证仍未实现；updater 产物签名只用于应用内更新完整性，不能替代操作系统代码签名与公证。

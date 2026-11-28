@@ -1,0 +1,95 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    ":semanticCommits"
+  ],
+  "timezone": "Asia/Shanghai",
+  "schedule": [
+    "before 7am on monday"
+  ],
+  "minimumReleaseAge": "3 days",
+  "automerge": false,
+  "prConcurrentLimit": 6,
+  "prHourlyLimit": 3,
+  "labels": [
+    "dependencies"
+  ],
+  "lockFileMaintenance": {
+    "enabled": false
+  },
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": [
+      "security"
+    ],
+    "minimumReleaseAge": "0 days",
+    "schedule": [
+      "at any time"
+    ]
+  },
+  "packageRules": [
+    {
+      "description": "Keep Tauri npm and Rust packages aligned on the same minor/patch release",
+      "groupName": "Tauri framework and plugins",
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "matchPackageNames": [
+        "/^@tauri-apps\\//",
+        "/^tauri(-build|-plugin-.*)?$/"
+      ]
+    },
+    {
+      "description": "Group non-major GitHub Actions updates",
+      "groupName": "GitHub Actions",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest"
+      ]
+    },
+    {
+      "description": "Group non-major frontend dependencies outside Tauri",
+      "groupName": "Frontend dependencies (non-major)",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "matchPackageNames": [
+        "!/^@tauri-apps\\//"
+      ]
+    },
+    {
+      "description": "Group non-major Rust dependencies outside Tauri",
+      "groupName": "Rust dependencies (non-major)",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "matchPackageNames": [
+        "!/^tauri(-build|-plugin-.*)?$/"
+      ]
+    },
+    {
+      "description": "Keep major updates isolated for manual review",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "addLabels": [
+        "major"
+      ]
+    }
+  ]
+}

@@ -2,6 +2,8 @@
 
 ## 2026-11-28
 
+- [ ] 新增 Renovate 依赖更新、安全分析套装与轻量跨平台 PR CI：主仓库配置 `renovate.json`（每周一分组、3 天冷静期、Tauri 前后端跨生态同组、安全漏洞即时告警、人工合并）、`src-tauri/deny.toml`（基于现有 655 个锁定依赖的 RustSec 与许可证白名单护栏）、`.github/workflows/security.yml`（CodeQL JS/TS & Actions、`cargo-deny`、`pnpm audit`、PR Dependency Review）、`SECURITY.md` 与 `.github/workflows/ci.yml`（前端测试构建 + Win/macOS/Linux Rust `fmt/test/clippy`）；官网 `nextmail-website` 同步配置 `renovate.json` 与 `.github/workflows/ci.yml`。
+
 - [x] 建立发布后官网全自动云端同步链路：主仓库新增英文 `CHANGELOG_EN.md` 并在 `.github/workflows/release.yml` 的 `publish` 公开 Release 后通过 `repository_dispatch`（`nextmail-release-published`）自动触发 `nextmail-dev/nextmail-website`；同步更新 `AGENTS.md` 与 `docs/project.md` 发布规则。官网侧去除 changelog 每项标题、补充 macOS 原生通知说明并新增 `.github/workflows/sync-release.yml` 与 `scripts/sync-release.mjs` 自动同步 Release 资产、上游文档与无标题双语更新日志。
 
 - [x] 修复 macOS 原生系统通知点击无法打开/激活应用及无法跳转对应邮件的问题：分析定位旧路径依赖 `tauri-plugin-notification` → `notify-rust` → `mac-notification-sys`（`NSUserNotificationCenter` 未开启 `wait_for_click` 导致点击回调被丢弃，且 `activate_candidate` 未在 macOS 主线程显式唤醒 `NSApplication`）。在打包为 `.app` 的 macOS 应用中改为原生 `UNUserNotificationCenter` 与常驻 `UNUserNotificationCenterDelegate`（通过已有锁定依赖 `objc2-user-notifications` / `objc2-app-kit` / `objc2-foundation` / `block2`，未引入新第三方包），处理前台展示、异步权限请求与横幅/通知中心点击；统一主窗口激活路径在 macOS 主线程调用 `NSApplication` 的 `unhide`、`activate`（macOS 14+）与 `activateIgnoringOtherApps(true)` 并先取消最小化再显示与聚焦，同时保持一次性随机 Token 安全边界与未打包 dev 回退。已通过用户实机验收。
