@@ -120,17 +120,18 @@ git diff --check
 
 - **未经明确要求，不 commit、push、创建/移动 tag、改远端、签名或发布。**
 - 当被要求提交时，直接提交到 `main`，不创建 feature 分支。
-- 发布时必须分两次提交：先提交已验收的阶段性修改（代码、测试、迁移及相应文档），再以独立的 `release: v...` 提交版本号、CHANGELOG 和版本号派生的 lockfile 变化；tag 只指向 release commit，禁止将两类修改合并。此规则只向后适用，除非用户明确要求，不为此重写已推送历史或移动既有 tag。
+- 发布时必须分两次提交：先提交已验收的阶段性修改（代码、测试、迁移及相应文档），再以独立的 `release: v...` 提交版本号、`CHANGELOG.md` / `CHANGELOG_EN.md` 和版本号派生的 lockfile 变化；tag 只指向 release commit，禁止将两类修改合并。此规则只向后适用，除非用户明确要求，不为此重写已推送历史或移动既有 tag。
 - 不用 `reset`/`checkout` 覆盖工作区，不清理无关文件；不得 reset、覆盖或顺手提交用户已有修改，出现重叠先说明。
 - 新依赖优先 MIT、Apache-2.0、BSD、ISC；其他许可先确认并按需更新 `docs/third-party-notices.md`。
 - 不提前开发当前范围外行为，不自行扩展依赖、安全策略或重大 UI 决策。
 - 正式测试与测试语料长期保留；临时探针、凭据、日志、截图、coverage 和临时数据在验证后清理。`dist/` 和 `src-tauri/target/` 是正常增量缓存，默认保留。
 - 用户只要明确说“发布”且未指定版本，就以仓库最新有效 `vMAJOR.MINOR.PATCH` tag 为基准自动递增 patch 版本，同步应用版本后提交、推送、创建并推送新 tag；用户指定版本时使用指定版本。`v*` tag 触发三平台 Release 工作流，普通分支 push/PR/手动 dispatch 不触发发布。
+- 发布公开 GitHub Release 后，由 `.github/workflows/release.yml` 自动通过 `repository_dispatch`（`nextmail-release-published`，使用 `WEBSITE_DISPATCH_TOKEN`）触发 `nextmail-dev/nextmail-website` 的云端 CI 自动同步最新 Release 安装包、`README` 和中英文 `CHANGELOG` 并部署官网，发布流程不依赖操作本地官网目录。
 
 ## 文档维护
 
 - `docs/project.md` 是新会话唯一必读的长期技术文档。当前能力、技术栈、目录、数据格式、运行语义、限制或开发约定变化时更新本文。
-- 编写 `CHANGELOG.md` 时必须使用用户能够轻易看懂的非技术语言，描述用户可感知的改进、修复和新增能力，不罗列代码、模块、内部实现或提交层面的变动。例如大型文件夹同步的改动应写成“优化同步大型文件夹时的内存占用”。
+- 编写 `CHANGELOG.md`（简体中文）与 `CHANGELOG_EN.md`（英文）时必须使用用户能够轻易看懂的非技术语言，描述用户可感知的改进、修复和新增能力，不罗列代码、模块、内部实现或提交层面的变动，也不添加版本营销副标题；每次发布必须成对更新两者以供官网云端自动同步。例如大型文件夹同步的改动应写成“优化同步大型文件夹时的内存占用”。
 - 不再创建开发计划文档；`docs/iterations/` 最后一份计划固定为 `2026-08-21-02-unread-view-and-sync-feedback.md`。完成开发后，在 `docs/iterations.md` 顶部的当天日期区块记录未勾选的简短待办项，日期按倒序排列；只有用户明确验收后才标记为 `[x]`。
 - 重大架构/安全取舍新增 ADR；已有决定变化时更新状态和修订说明。
 - 不创建会话式交接文档、独立 change 流水账或总体计划；`docs/iterations.md` 只保留按日概括，Git 历史承担逐提交细节。

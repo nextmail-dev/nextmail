@@ -350,8 +350,8 @@ HTML-only 邮件的派生纯文本与列表预览只从 `<body>` 内容提取，
 - 正式测试和测试语料长期保留；临时探针、凭据、日志、截图、coverage 和临时数据在验证后清理。
 - `dist/` 和 `src-tauri/target/` 是正常增量缓存，默认保留。
 - Git 历史承担逐提交细节；`docs/iterations.md` 只按日期保留简短开发摘要。
-- 发布新版本时保持两个顺序提交：先提交已经验收的功能、测试与实现文档，再单独提交版本号、`CHANGELOG.md` 和发布记录；不得把整轮功能变更与发布准备压进同一个 commit。
-- `CHANGELOG.md` 面向最终用户，必须使用容易理解的非技术语言，描述用户能感知的改进、修复和新增能力，不写代码、模块、内部实现或提交层面的变动。例如大型文件夹同步的改动应写成“优化同步大型文件夹时的内存占用”。
+- 发布新版本时保持两个顺序提交：先提交已经验收的功能、测试与实现文档，再单独提交版本号、`CHANGELOG.md` / `CHANGELOG_EN.md` 和发布记录；不得把整轮功能变更与发布准备压进同一个 commit。
+- `CHANGELOG.md`（简体中文）与 `CHANGELOG_EN.md`（英文）面向最终用户，必须成对维护，使用容易理解的非技术语言，描述用户能感知的改进、修复和新增能力，不写代码、模块、内部实现或提交层面的变动，也不写版本营销标题。例如大型文件夹同步的改动应写成“优化同步大型文件夹时的内存占用”。
 - 既有 iteration 作为历史保留，最后一份为 `2026-08-21-02-unread-view-and-sync-feedback.md`；此后不再新增计划文件。
 - 不重新建立会话 handoff、独立 changes 流水账或重复的 architecture/technical-reference/master-plan。
 
@@ -410,6 +410,7 @@ git diff --check
 - 不为测试工作流随意创建/推送 tag。
 - 用户明确说“发布”且未指定版本时，以仓库最新有效 `vMAJOR.MINOR.PATCH` tag 为基准自动递增 patch 版本，同步应用版本后提交、推送、创建并推送新 tag；指定版本时使用指定版本。
 - 发布 tag 成功推送到远端即完成代理侧发布动作；默认不等待 GitHub Actions 构建结束，后续失败由用户提出后再排查，除非用户明确要求持续跟踪。
+- 官网自动联动：`release.yml` 的 `publish` 任务公开 GitHub Release 后，通过 `repository_dispatch`（事件 `nextmail-release-published`，使用仓库 Secret `WEBSITE_DISPATCH_TOKEN`）自动触发 `nextmail-dev/nextmail-website` 的 `.github/workflows/sync-release.yml`；官网工作流自动拉取最新 Release 资产与对应 tag 的 `CHANGELOG.md`、`CHANGELOG_EN.md`、`README.md`、`README_ZH.md`，生成无标题双语更新日志、执行全量校验并推送 `main` 触发 Cloudflare Pages 自动部署。未配置 `WEBSITE_DISPATCH_TOKEN` 时仅打印警告，不阻断已发布的 Release。
 
 ## 10. 长期记忆与已知限制
 
