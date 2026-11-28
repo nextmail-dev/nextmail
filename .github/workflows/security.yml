@@ -60,7 +60,7 @@ jobs:
 
       - name: Run cargo-deny checks
         working-directory: src-tauri
-        run: cargo deny check --locked advisories bans licenses sources
+        run: cargo deny --locked check advisories bans licenses sources
 
   pnpm-audit:
     name: Frontend dependency audit

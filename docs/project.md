@@ -112,7 +112,7 @@ NextMail 是基于 Tauri 2、React/TypeScript 和 Rust 的本地优先桌面邮�
 
 ## 3. 技术栈与仓库地图
 
-前端使用 React 19、TypeScript 5.8、Vite 7、TanStack Query 5、react-i18next、react-markdown 10、Tailwind CSS 4、Radix Primitives、Tiptap/ProseMirror 3.27.3、CodeMirror 6、Vitest、Testing Library 和 jsdom。
+前端使用 React 19、TypeScript 5.8、Vite 7、TanStack Query 5、react-i18next、react-markdown 10、Tailwind CSS 4、Radix Primitives、Tiptap/ProseMirror 3.35.0、CodeMirror 6、Vitest、Testing Library 和 jsdom。
 
 文件夹排序与邮件移动共用 `@dnd-kit/core` 拖拽上下文：文件夹长按 360ms 后可同级排序，子树整体移动，保持单条插入线；邮件移动超过 6px 开始拖动，支持单封与已选多封，按实际来源文件夹分组复用既有移动 Command。真实文件夹与收藏入口均可接收邮件，虚拟星标/未读、不可选文件夹和全部来自目标文件夹的选择不接受投放；待操作邮件不能开始拖动。Escape 或释放到目标外取消，切换账户或工作区卸载上下文。多来源部分失败时等待所有分组结束再刷新缓存，并移除已成功移动的选择；错误沿用列表提示。拖拽不载入正文，边缘自动滚动限定在文件夹列表；现有方向键选择及右键操作继续保留。
 
