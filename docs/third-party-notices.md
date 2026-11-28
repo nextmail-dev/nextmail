@@ -7,7 +7,7 @@ NextMail 当前不再随安装包分发 Roboto、Droid Sans Fallback 或其他�
 ## Tauri 系统通知插件
 
 - 版本：tauri-plugin-notification 2.8.0。
-- 用途：Rust 侧发送 Windows、macOS 和 Linux 系统新邮件通知，并接收通知点击以定位邮件。
+- 用途：Rust 侧发送 Windows、Linux 与未打包 macOS 开发环境的系统新邮件通知并接收点击回调；打包后的 macOS `.app` 直接使用锁文件中已有的 `objc2`、`objc2-foundation`、`objc2-app-kit`、`objc2-user-notifications` 和 `block2`（均为 MIT 或 Zlib OR Apache-2.0 OR MIT）接入原生 `UNUserNotificationCenter` 与应用激活。
 - 来源：https://github.com/tauri-apps/plugins-workspace/tree/v2/plugins/notification
 - 许可证：Apache-2.0 OR MIT；Copyright 2019–2023 Tauri Programme within The Commons Conservancy。
 - 间接依赖 notify-rust、mac-notification-sys、tauri-winrt-notification、rand / rand_core、zbus 和 Windows Rust 支持包均可选 MIT 或 Apache-2.0。

@@ -1,3 +1,8 @@
+#[cfg(target_os = "macos")]
+mod macos;
+
+use std::path::Path;
+
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::{ActionPerformed, NotificationExt, PermissionState};
 
@@ -8,6 +13,12 @@ use crate::core::{
 const TARGET_KEY: &str = "nextmailTarget";
 
 pub fn setup(app: &AppHandle) -> CommandResult<()> {
+    #[cfg(target_os = "macos")]
+    if macos::is_bundled_app() {
+        macos::setup(app);
+        return Ok(());
+    }
+
     let action_app = app.clone();
     app.notification()
         .on_action(move |action| {
@@ -27,7 +38,12 @@ fn action_target(action: &ActionPerformed) -> Option<&str> {
     action.notification()?.extra().get(TARGET_KEY)?.as_str()
 }
 
-pub fn ensure_permission(app: &AppHandle) -> CommandResult<()> {
+pub async fn ensure_permission(app: &AppHandle) -> CommandResult<()> {
+    #[cfg(target_os = "macos")]
+    if macos::is_bundled_app() {
+        return macos::ensure_permission().await;
+    }
+
     let permission = app.notification().request_permission().map_err(|error| {
         crate::diagnostics::command_error("notification.system_permission_failed", false, &error)
     })?;
@@ -35,6 +51,13 @@ pub fn ensure_permission(app: &AppHandle) -> CommandResult<()> {
         return Err(CommandError::new("notification.system_permission_denied"));
     }
     Ok(())
+}
+
+pub(crate) fn activate_app(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    macos::activate_app(app);
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
 }
 
 pub fn present(app: &AppHandle, candidates: &[NewMailCandidate], mode: &SystemNotificationMode) {
@@ -63,6 +86,12 @@ pub fn present(app: &AppHandle, candidates: &[NewMailCandidate], mode: &SystemNo
     let token = state.notifications.register_system_target(last);
     // Only an opaque token goes through the OS callback. Resolve the trusted
     // location once in Rust instead of accepting location IDs from its payload.
+    #[cfg(target_os = "macos")]
+    if macos::is_bundled_app() {
+        macos::present(app, &title, &body, &token);
+        return;
+    }
+
     let result = app
         .notification()
         .builder()
@@ -74,6 +103,25 @@ pub fn present(app: &AppHandle, candidates: &[NewMailCandidate], mode: &SystemNo
         let _ = state.notifications.take_system_target(&token);
         let _ = crate::diagnostics::command_error("notification.system_send_failed", true, &error);
     }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_macos_app_bundle(bundle_id: Option<&str>, bundle_path: &str) -> bool {
+    let Some(bundle_id) = bundle_id.map(str::trim) else {
+        return false;
+    };
+    if bundle_id.is_empty() {
+        return false;
+    }
+    Path::new(bundle_path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_default_macos_action(action_id: &str, default_action_id: &str) -> bool {
+    !default_action_id.is_empty() && action_id == default_action_id
 }
 
 fn activate(app: &AppHandle, token: &str) {
@@ -249,5 +297,38 @@ mod tests {
         assert_eq!(summary.1, "Sender: (No subject)");
         assert_eq!(text("<b>\n&"), "‹b›＆");
         assert_eq!(text(&"x".repeat(500)).len(), 256);
+    }
+
+    #[test]
+    fn macos_bundle_detection_requires_identifier_and_app_extension() {
+        assert!(is_macos_app_bundle(
+            Some("com.taurusxin.nextmail"),
+            "/Applications/NextMail.app"
+        ));
+        assert!(is_macos_app_bundle(
+            Some("com.taurusxin.nextmail"),
+            "/Users/dev/NextMail.APP"
+        ));
+        assert!(!is_macos_app_bundle(None, "/Applications/NextMail.app"));
+        assert!(!is_macos_app_bundle(
+            Some("   "),
+            "/Applications/NextMail.app"
+        ));
+        assert!(!is_macos_app_bundle(
+            Some("com.taurusxin.nextmail"),
+            "/Users/dev/nextmail/src-tauri/target/debug"
+        ));
+    }
+
+    #[test]
+    fn macos_action_filter_accepts_only_non_empty_default_action() {
+        const DEFAULT_ACTION: &str = "com.apple.UNNotificationDefaultActionIdentifier";
+        assert!(is_default_macos_action(DEFAULT_ACTION, DEFAULT_ACTION));
+        assert!(!is_default_macos_action(
+            "com.apple.UNNotificationDismissActionIdentifier",
+            DEFAULT_ACTION
+        ));
+        assert!(!is_default_macos_action("custom", DEFAULT_ACTION));
+        assert!(!is_default_macos_action("", ""));
     }
 }

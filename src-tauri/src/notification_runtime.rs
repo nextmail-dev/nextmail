@@ -514,25 +514,8 @@ pub(crate) async fn activate_candidate(app: &AppHandle, candidate: &NewMailCandi
     if state.demo.active() || state.service.account_record(&candidate.account_id).is_err() {
         return;
     }
-    if let Some(main) = app.get_webview_window("main") {
-        if let Err(error) = main.show() {
-            tracing::warn!(
-                error_type = std::any::type_name_of_val(&error),
-                "main window show failed"
-            );
-        }
-        if let Err(error) = main.unminimize() {
-            tracing::warn!(
-                error_type = std::any::type_name_of_val(&error),
-                "main window unminimize failed"
-            );
-        }
-        if let Err(error) = main.set_focus() {
-            tracing::warn!(
-                error_type = std::any::type_name_of_val(&error),
-                "main window focus failed"
-            );
-        }
+    if app.get_webview_window("main").is_some() {
+        crate::tray_runtime::show_main_window(app);
         if let Some(target) = state.mail.resolve_notification_target(candidate).await {
             if let Some(message_id) = target.message_id.as_ref() {
                 if let Err(error) = state

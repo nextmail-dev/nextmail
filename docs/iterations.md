@@ -2,6 +2,8 @@
 
 ## 2026-11-28
 
+- [x] 修复 macOS 原生系统通知点击无法打开/激活应用及无法跳转对应邮件的问题：分析定位旧路径依赖 `tauri-plugin-notification` → `notify-rust` → `mac-notification-sys`（`NSUserNotificationCenter` 未开启 `wait_for_click` 导致点击回调被丢弃，且 `activate_candidate` 未在 macOS 主线程显式唤醒 `NSApplication`）。在打包为 `.app` 的 macOS 应用中改为原生 `UNUserNotificationCenter` 与常驻 `UNUserNotificationCenterDelegate`（通过已有锁定依赖 `objc2-user-notifications` / `objc2-app-kit` / `objc2-foundation` / `block2`，未引入新第三方包），处理前台展示、异步权限请求与横幅/通知中心点击；统一主窗口激活路径在 macOS 主线程调用 `NSApplication` 的 `unhide`、`activate`（macOS 14+）与 `activateIgnoringOtherApps(true)` 并先取消最小化再显示与聚焦，同时保持一次性随机 Token 安全边界与未打包 dev 回退。已通过用户实机验收。
+
 - [x] 重构邮件同步引擎与前端流式列表：后端实现多文件夹×多会话优先级调度器（按焦点文件夹与角色优先、文件夹亲和、UID 降序 + `5→10→20` 慢启动分批、单会话 `BODYSTRUCTURE` 局部降级与 `STATUS`/`CONDSTORE CHANGEDSINCE` 增量快速路径）；新增纯状态机动态自适应 IMAP 会话预算（每账户 `2..8`/硬上限 `12`/全局 `24`、内置服务商提示、限流收缩与 60s 冷却、交互优先让位及迁移 `0034` 持久化天花板）；新增 SQLite 单写者分组提交 Actor（`SAVEPOINT` 隔离、头/结构/预览合并单次落库）；事件改为 `main` 窗口定向的 32ms 聚合批次 `messages-arrived` 与按变更触发的 `mailbox-reconciled` 并扩展并发多文件夹进度。前端移除每帧全量 O(n) 扫描、对列表行做 `memo` 化并提升为单一共享右键菜单，采用跨页二分有序插入（取消首页 50 封裁剪防止邮件消失）、每帧自适应步进流水消费并接入“未读邮件”/“星标邮件”聚合视图。已通过用户实机验收。
 
 ## 2026-10-31

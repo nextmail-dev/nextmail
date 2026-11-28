@@ -244,7 +244,7 @@ pub fn get_notification_preferences(
 }
 
 #[tauri::command]
-pub fn set_notification_preferences(
+pub async fn set_notification_preferences(
     state: State<'_, AppState>,
     app: AppHandle,
     preferences: NotificationPreferences,
@@ -254,7 +254,7 @@ pub fn set_notification_preferences(
         && preferences.use_system_notifications
         && (!previous.enabled || !previous.use_system_notifications)
     {
-        crate::system_notifications::ensure_permission(&app)?;
+        crate::system_notifications::ensure_permission(&app).await?;
     }
     let preferences = state.service.set_notification_preferences(preferences)?;
     state.notifications.preferences_changed();

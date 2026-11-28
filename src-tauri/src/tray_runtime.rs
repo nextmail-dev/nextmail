@@ -174,18 +174,42 @@ pub fn apply_main_close_action(app: &AppHandle, action: MainCloseAction) -> Comm
     }
 }
 
-fn show_main_window(app: &AppHandle) {
+pub(crate) fn show_main_window(app: &AppHandle) {
+    crate::system_notifications::activate_app(app);
+    #[cfg(target_os = "macos")]
+    if let Err(error) = app.show() {
+        tracing::warn!(
+            error_type = std::any::type_name_of_val(&error),
+            "macos application show failed"
+        );
+    }
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    if let Err(error) = window
-        .show()
-        .and_then(|_| window.unminimize())
-        .and_then(|_| window.set_focus())
-    {
+    #[cfg(target_os = "macos")]
+    if let Err(error) = window.unminimize() {
         tracing::warn!(
             error_type = std::any::type_name_of_val(&error),
-            "tray main window activation failed"
+            "main window unminimize failed"
+        );
+    }
+    if let Err(error) = window.show() {
+        tracing::warn!(
+            error_type = std::any::type_name_of_val(&error),
+            "main window show failed"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Err(error) = window.unminimize() {
+        tracing::warn!(
+            error_type = std::any::type_name_of_val(&error),
+            "main window unminimize failed"
+        );
+    }
+    if let Err(error) = window.set_focus() {
+        tracing::warn!(
+            error_type = std::any::type_name_of_val(&error),
+            "main window focus failed"
         );
     }
 }
