@@ -13,11 +13,15 @@ all-features = false
 [advisories]
 version = 2
 yanked = "warn"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained (not a vulnerability) and is also required transitively by async-imap 0.11; defer migration to jiff/time." },
+    { id = "RUSTSEC-2026-0592", reason = "url 2.5.9 is not yet synced to local Cargo mirror; NextMail does not call Url::origin() on untrusted blob: URLs. Remove once url >= 2.5.9 is locked." },
+]
 
 [licenses]
 version = 2
 confidence-threshold = 0.8
+unused-allowed-license = "allow"
 allow = [
     "MIT",
     "Apache-2.0",

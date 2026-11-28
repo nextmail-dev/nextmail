@@ -33,7 +33,7 @@ lettre = { version = "0.11", default-features = false, features = ["builder", "p
 mail-builder = "0.4"
 mail-parser = { version = "0.11", features = ["full_encoding"] }
 mime_guess = "2"
-quick-xml = { version = "0.38", features = ["serialize"] }
+quick-xml = { version = "0.41", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
