@@ -1,5 +1,9 @@
 # NextMail 开发记录
 
+## 2026-12-11
+
+- [ ] 修复 Renovate 更新后的本地构建。恢复 Rust 依赖的兼容版本声明，将 Rust Tauri 和对话框插件锁定到与 npm 一致的版本。CI 检查 npm 与 Rust 的版本配对，Renovate 单独提交破坏性的 `0.x` Rust 升级。
+
 ## 2026-11-28
 
 - [ ] 新增 Renovate 依赖更新、安全分析套装与轻量跨平台 PR CI：主仓库配置 `renovate.json`（每周一分组、3 天冷静期、Tauri 前后端跨生态同组、安全漏洞即时告警、人工合并）、`src-tauri/deny.toml`（基于现有 655 个锁定依赖的 RustSec 与许可证白名单护栏）、`.github/workflows/security.yml`（CodeQL JS/TS & Actions、`cargo-deny`、`pnpm audit`、PR Dependency Review）、`SECURITY.md` 与 `.github/workflows/ci.yml`（前端测试构建 + Win/macOS/Linux Rust `fmt/test/clippy`）；官网 `nextmail-website` 同步配置 `renovate.json` 与 `.github/workflows/ci.yml`。

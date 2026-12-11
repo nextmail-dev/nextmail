@@ -31,7 +31,7 @@
   },
   "packageRules": [
     {
-      "description": "Keep Tauri npm and Rust packages aligned on the same minor/patch release",
+      "description": "Propose Tauri npm and Rust updates together",
       "groupName": "Tauri framework and plugins",
       "matchUpdateTypes": [
         "minor",
@@ -69,17 +69,32 @@
       ]
     },
     {
-      "description": "Group non-major Rust dependencies outside Tauri",
+      "description": "Group compatible Rust updates outside Tauri",
       "groupName": "Rust dependencies (non-major)",
       "matchManagers": [
         "cargo"
       ],
+      "matchIsBreaking": false,
       "matchUpdateTypes": [
         "minor",
         "patch"
       ],
       "matchPackageNames": [
         "!/^tauri(-build|-plugin-.*)?$/"
+      ]
+    },
+    {
+      "description": "Flag breaking pre-1.0 Rust updates for individual review",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchIsBreaking": true,
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "addLabels": [
+        "breaking"
       ]
     },
     {

@@ -1,6 +1,6 @@
 # NextMail 项目开发手册
 
-更新时间：2026-11-28
+更新时间：2026-12-11
 
 Nova 与 Lyra 均不在文件夹、收藏夹、联系人入口及设置导航选中项左侧显示标识线，选中状态通过背景和文字颜色表达；设置导航相邻项目无额外间距。
 
@@ -112,7 +112,7 @@ NextMail 是基于 Tauri 2、React/TypeScript 和 Rust 的本地优先桌面邮�
 
 ## 3. 技术栈与仓库地图
 
-前端使用 React 19、TypeScript 5.8、Vite 7、TanStack Query 5、react-i18next、react-markdown 10、Tailwind CSS 4、Radix Primitives、Tiptap/ProseMirror 3.35.0、CodeMirror 6、Vitest、Testing Library 和 jsdom。
+前端使用 React 19、TypeScript 5.9、Vite 7、TanStack Query 5、react-i18next、react-markdown 10、Tailwind CSS 4、Radix Primitives、Tiptap/ProseMirror 3.35、CodeMirror 6、Vitest、Testing Library 和 jsdom。
 
 文件夹排序与邮件移动共用 `@dnd-kit/core` 拖拽上下文：文件夹长按 360ms 后可同级排序，子树整体移动，保持单条插入线；邮件移动超过 6px 开始拖动，支持单封与已选多封，按实际来源文件夹分组复用既有移动 Command。真实文件夹与收藏入口均可接收邮件，虚拟星标/未读、不可选文件夹和全部来自目标文件夹的选择不接受投放；待操作邮件不能开始拖动。Escape 或释放到目标外取消，切换账户或工作区卸载上下文。多来源部分失败时等待所有分组结束再刷新缓存，并移除已成功移动的选择；错误沿用列表提示。拖拽不载入正文，边缘自动滚动限定在文件夹列表；现有方向键选择及右键操作继续保留。
 
@@ -368,7 +368,7 @@ pnpm tauri dev
 
 `pnpm tauri dev` 是桌面联调入口并复用 Rust 增量缓存。纯浏览器层可用 `pnpm dev`，但不能替代 Tauri Command、Capability、Keyring、文件选择器和窗口生命周期验收。
 
-Tauri 的 npm API 与 Rust `tauri` 必须保持相同 major/minor，补丁号可以不同；当前锁定为 `@tauri-apps/api` / CLI `2.12.4` 与 Rust `tauri` `2.12.5`。通知插件最低 `2.8`，使用其桌面点击回调；`tauri-build` 和各插件独立编号，不要求全部改成 `2.12`。升级 npm 依赖后须同步更新并提交 `src-tauri/Cargo.lock`，不要绕过版本检查。
+Tauri 的 npm API 与 Rust `tauri` 必须保持相同主版本和次版本，补丁号可以不同。对话框插件的 npm 与 Rust 包也按各自的主版本和次版本对齐。当前 Tauri API、CLI 和 Rust `tauri` 锁定为 `2.13.0`，两个对话框包锁定为 `2.9.0`。`tauri-build` 与各插件独立编号，通知插件最低为 `2.8`。跨次版本升级时同步更新 `pnpm-lock.yaml` 与 `src-tauri/Cargo.lock`，CI 在前端测试前检查两组 npm/Rust 配对版本。
 
 日常不运行 Tauri bundle；仅在用户明确要求发布或打包时执行。
 
@@ -422,7 +422,7 @@ git diff --check
 - 搜索支持当前账户内的当前文件夹或全部可选文件夹，不做跨账户或会话聚合；1–2 字符的无结果、稀有结果查询仍是目标范围内的顺序检查，是否需要额外短字符倒排索引应以大型真实数据库基准决定。
 - 通知默认使用自有窗口，可在设置中切换为系统通知：Windows/Linux 与未打包的 macOS 开发进程通过官方 `tauri-plugin-notification` 插件发送与回调；打包为 `.app` 的 macOS 应用直接通过原生 `UNUserNotificationCenter` 及其常驻 Delegate 请求权限、投递通知并处理横幅/通知中心点击，点击时在主线程恢复并激活应用（`unhide` + `activate` / `activateIgnoringOtherApps`）与主窗口，再凭一次性随机 Token 定位对应邮件并标记已读。
 - Vite 主入口仍有大于 500 kB 的 chunk 警告；不要把全局拆包混入无关阶段。
-- 前端没有 ESLint/Prettier；常规 `main` 推送与 PR 由 `.github/workflows/ci.yml` 运行前端 `pnpm test` / `pnpm build` 与 Linux/Windows/macOS 三平台 Rust `fmt` / `test` / `clippy` 校验（不做 Tauri 打包），`.github/workflows/security.yml` 负责 CodeQL（JS/TS + Actions）、`src-tauri/deny.toml`（RustSec 漏洞与许可证白名单）、`pnpm audit` 与 PR 依赖审查；依赖更新由根目录 `renovate.json` 每周一分组提 PR（新版本 3 天冷静期、Tauri 前后端跨生态同组升级、全部人工合并）。
+- 前端没有 ESLint/Prettier。常规 `main` 推送与 PR 由 `.github/workflows/ci.yml` 运行前端 `pnpm test` / `pnpm build` 与 Linux/Windows/macOS 三平台 Rust `fmt` / `test` / `clippy` 校验（不做 Tauri 打包）。`.github/workflows/security.yml` 负责 CodeQL（JS/TS + Actions）、`src-tauri/deny.toml`（RustSec 漏洞与许可证白名单）、`pnpm audit` 与 PR 依赖审查。Renovate 每周一分组提交依赖更新，保留 3 天冷静期和人工合并。Tauri 前后端同组提议升级，Cargo 识别为破坏性更新的 `0.x` 跨版本升级单独审查。
 - 日志在应用本地数据目录的 `logs/nextmail.YYYY-MM-DD.log`，按日滚动，最多保留 14 个日志文件；写入队列上限 1,024 条，正常退出时显式刷新。文件日志无法初始化时退回 stderr，不因日志初始化 panic。只接收 NextMail 自身 tracing target，避免 `RUST_LOG` 打开第三方协议内容日志。同一错误码/来源/原因在 60 秒内合并，下一条同类日志携带被抑制数量；去重表最多 256 项。前端上报最多 4 个并发、128 项去重状态，Rust 再验证代码与分类并限流；原始异常文本、堆栈、params 和 panic payload 均不写入日志。未分类错误保留类型和来源，不根据原始文本猜测原因。
 - 远程图片代理/缓存、CSS 背景图和 Web Font 未实现。
 - Windows 正式代码签名与 Apple Developer 签名/公证仍未实现；updater 产物签名只用于应用内更新完整性，不能替代操作系统代码签名与公证。
